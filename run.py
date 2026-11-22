@@ -33,7 +33,7 @@ from app.models.calibration import CalibrationTracker
 from app.monitoring.logging_utils import setup_logging
 from app.state_machine import State, StateMachine
 from app.strategy.engine import evaluate_signal
-from app.strategy.risk import exposure_allows, session_status, utc_day_start
+from app.strategy.risk import exposure_allows, session_status, utc_day_start, window_allows
 from app.strategy.signals import TickSignalDetector, candle_confirms, direction_allowed, reference_candle
 from app.strategy.staking import build_staking_engine
 
@@ -62,6 +62,7 @@ class Bot:
         self._evaluating: set[str] = set()
         self._session_cache: tuple | None = None   # (fetched_at, pnl)
         self._session_state_logged = "OK"
+        self._window_open: dict[str, bool] = {}     # last logged in/out-of-window state per symbol
         # trade_id -> symbol for every position occupying a slot. Shadow
         # trades occupy slots too, until resolved, so shadow mode behaves like
         # live (one contract at a time) and its record predicts live results.
@@ -82,6 +83,18 @@ class Bot:
             return len(self.open_positions)
         return sum(1 for s in self.open_positions.values() if s == symbol)
 
+    def _in_trading_window(self, symbol: str) -> bool:
+        """TRADING_WINDOWS_UTC gate. Checked before any candle fetch, Monte
+        Carlo or proposal request, so a signal outside the symbol's hours
+        costs nothing. Logs only when the symbol's state changes."""
+        allowed = window_allows(self.cfg.trading_windows, symbol)
+        if self._window_open.get(symbol) != allowed:
+            self._window_open[symbol] = allowed
+            windows = self.cfg.trading_windows.get(symbol)
+            self.logger.info(f"{symbol}: {'inside' if allowed else 'OUTSIDE'} trading window {windows} UTC"
+                             f"{'' if allowed else ' -- signals ignored until it opens'}")
+        return allowed
+
     # ------------------------------------------------------------- startup
     async def start(self):
         self.sm.transition(State.INITIALIZING)
@@ -98,6 +111,9 @@ class Bot:
             f"{self.cfg.duration_minutes}m Ends Between | barriers={self.cfg.barrier_mode} scales={self.cfg.barrier_scales} | "
             f"regime_gate={self.cfg.use_regime_gate} edge_gate={self.cfg.use_edge_gate}"
         )
+        if self.cfg.trading_windows:
+            self.logger.info(f"TRADING WINDOWS (UTC, start inclusive/end exclusive): {self.cfg.trading_windows} "
+                             f"| symbols not listed trade all day")
         if hasattr(self.staking, "ladder"):
             self.logger.info(f"STAKE LADDER (after 0,1,2.. losses): {self.staking.ladder()} "
                              f"| target={self.cfg.target_profit} stop_loss={self.cfg.stop_loss} halt={self.cfg.session_halt}")
@@ -260,6 +276,8 @@ class Bot:
             return
         status, pnl = self._session()
         if status != "OK":
+            return
+        if not self._in_trading_window(symbol):
             return
 
         det = self.detectors[symbol]
@@ -530,6 +548,8 @@ class Bot:
             "loss_streak": streak,
             "next_stake": self.staking.stake_for(consecutive_losses=streak),
             "signals_ready": {s: d.ready for s, d in self.detectors.items()},
+            "trading_windows_utc": self.cfg.trading_windows,
+            "in_window_now": {s: window_allows(self.cfg.trading_windows, s) for s in self.cfg.symbols},
             "staked_today": round(self.storage.stake_since(utc_day_start(), shadow=shadow), 2),
             "max_daily_exposure": self.cfg.max_daily_exposure,
             "shadow": self.storage.performance_summary(shadow=True),

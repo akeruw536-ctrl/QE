@@ -14,6 +14,8 @@ import re
 from dataclasses import dataclass, field
 from typing import Dict, List, Tuple
 
+from app.strategy.risk import parse_trading_windows
+
 
 def _env_bool(name: str, default: bool) -> bool:
     val = os.getenv(name)
@@ -160,6 +162,12 @@ class Config:
     max_probability_uncertainty: float = float(os.getenv("MAX_PROB_UNCERTAINTY", "0.06"))
     max_model_disagreement: float = float(os.getenv("MAX_MODEL_DISAGREEMENT", "0.05"))
 
+    # --- trading hours ([ADDED]) ---
+    # Per-symbol UTC (GMT) trading windows, e.g. "1HZ10V:0-9,RDBEAR:9-24".
+    # Start inclusive, end exclusive, wraps midnight if start > end. Symbols
+    # not listed trade all day; empty/unset = no restriction at all.
+    trading_windows_raw: str = field(default_factory=lambda: os.getenv("TRADING_WINDOWS_UTC", "").strip())
+
     # --- session limits ---
     # [XML] Target Profit = 62, Stop Loss = 200. 0 disables either one.
     target_profit: float = float(os.getenv("TARGET_PROFIT", "62"))
@@ -185,6 +193,16 @@ class Config:
 
     staking: StakingConfig = field(default_factory=StakingConfig)
     monte_carlo: MonteCarloConfig = field(default_factory=MonteCarloConfig)
+
+    @property
+    def trading_windows(self) -> Dict[str, List[Tuple[int, int]]]:
+        """Parsed TRADING_WINDOWS_UTC. A malformed value is reported by
+        validate() and treated as 'no windows' here so the bot never crashes
+        in a restart loop on a typo (LIVE mode then falls back to shadow)."""
+        try:
+            return parse_trading_windows(self.trading_windows_raw)
+        except ValueError:
+            return {}
 
     def is_live(self) -> bool:
         return self.account_mode == "LIVE"
@@ -217,6 +235,14 @@ class Config:
             problems.append("BARRIER_SCALES must be positive numbers.")
         if self.duration_minutes < 1:
             problems.append("DURATION_MINUTES must be >= 1.")
+        try:
+            windows = parse_trading_windows(self.trading_windows_raw)
+        except ValueError as exc:
+            problems.append(f"TRADING_WINDOWS_UTC invalid: {exc}")
+        else:
+            unknown = sorted(set(windows) - set(self.symbols))
+            if unknown:
+                problems.append(f"TRADING_WINDOWS_UTC lists symbols not in SYMBOLS: {', '.join(unknown)}.")
         if self.db_schema and not re.fullmatch(r"[a-z_][a-z0-9_]{0,62}", self.db_schema):
             problems.append("DB_SCHEMA must be lowercase letters, digits and _ (e.g. qe).")
         return problems

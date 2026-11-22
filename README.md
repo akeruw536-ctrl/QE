@@ -21,7 +21,8 @@ Deploys exactly like ER: Dockerfile + `python run.py` on Railway.
 2. **Monte Carlo + calibration + live proposal + edge gate** (`USE_EDGE_GATE`, `MIN_EDGE`, `MIN_EV`): prices the probability of finishing inside the barriers, compares it with what Deriv charges, and learns from settled trades.
 3. **Adaptive barriers** (`BARRIER_SCALES`, `BARRIER_SELECTION`): on every signal, 9 widths (0.6x to 2.0x the XML width) are quoted live in parallel; every one that passes the gates is a candidate and the best is bought. `BARRIER_SELECTION=edge` (default) picks the highest edge, `ev` the highest expected profit per stake. `BARRIER_SCALES=1.0` = XML barriers only.
 4. **Volatility-scaled barriers** (`BARRIER_MODE=auto|vol|fixed`): the XML's 41 points only make sense for 1HZ90V (it is ~1 sigma of a 2-minute move there). Other symbols get `BARRIER_VOL_MULTIPLE x sigma x sqrt(minutes)`.
-5. **Safety rails**: `STAKING_MAXIMUM_STAKE` (the XML had none), session halt that lasts until 00:00 UTC instead of stopping forever, DB retry/fallback, restart-safe ladder.
+5. **Trading hours** (`TRADING_WINDOWS_UTC`): per-symbol windows in UTC/GMT, e.g. `1HZ10V:0-9,RDBEAR:9-24`. Start is inclusive, end is exclusive (`0-9` = 00:00-08:59, `9-24` = 09:00-23:59); `22-4` wraps midnight; repeat a symbol for several windows (`RDBEAR:0-2,RDBEAR:9-24`). Symbols not listed trade all day; unset/empty = no restriction. Signals outside a symbol's window are ignored before any proposal or Monte Carlo work. A typo is reported at startup (and LIVE mode falls back to shadow-only, like any other config problem). `/stats` shows `trading_windows_utc` and `in_window_now`.
+6. **Safety rails**: `STAKING_MAXIMUM_STAKE` (the XML had none), session halt that lasts until 00:00 UTC instead of stopping forever, DB retry/fallback, restart-safe ladder.
 
 With `USE_REGIME_GATE=false USE_EDGE_GATE=false BARRIER_SCALES=1.0 STAKING_MAXIMUM_STAKE=100` it is the plain XML strategy.
 
