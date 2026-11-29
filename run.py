@@ -63,6 +63,7 @@ class Bot:
         self.candles_by_symbol: dict[str, list] = {}
         self.detectors: dict[str, TickSignalDetector] = {}
         self._evaluating: set[str] = set()
+        self._pending_claim: dict[str, str] = {}      # symbol -> trade_id holding the slot before the trade is recorded
         self._streak_handled = 0                     # MAX_LOSS_STREAK: streak length already paused for
         self._streak_resume_at = 0.0
         self._last_scan: dict[str, float] = {}       # SIGNAL_MODE quote/both: last scan time per symbol
@@ -246,8 +247,8 @@ class Bot:
         if symbol in self._evaluating:
             return
         if (self._open_count(symbol) >= self.cfg.max_concurrent_per_symbol
-                or self._open_count() >= self.cfg.max_concurrent_contracts):
-            return  # a contract is running; the XML also waits for its result
+                or self._open_count() + len(self._evaluating) >= self.cfg.max_concurrent_contracts):
+            return  # a contract is running or another symbol is already being decided; the XML also waits
         if scan:
             self._last_scan[symbol] = time.time()
         self._spawn(self._handle_signal(symbol, direction), f"signal-{symbol}")
@@ -282,6 +283,9 @@ class Bot:
             self.sm.enter_caution(symbol, f"signal error: {exc!r}", self.cfg.caution_cooldown_seconds)
         finally:
             self._evaluating.discard(symbol)
+            stale = self._pending_claim.pop(symbol, None)       # a claim whose buy failed or raised
+            if stale is not None:
+                self.open_positions.pop(stale, None)
             if self._open_count() == 0 and self.sm.state not in (State.READY, State.CAUTION):
                 self.sm.transition(State.READY)
 
@@ -384,6 +388,17 @@ class Bot:
             )
             return
 
+        # [FIXED] Claim the single contract slot atomically (no await between the check and
+        # the claim). Two symbols decided at the same moment used to both pass the check made
+        # when each signal started and both bought, doubling the exposure.
+        if (self._open_count() >= self.cfg.max_concurrent_contracts
+                or self._open_count(symbol) >= self.cfg.max_concurrent_per_symbol):
+            self.logger.info(f"{symbol}: another contract took the slot while this one was being priced -- skipped")
+            self.sm.transition(State.READY)
+            return
+        self.open_positions[row["trade_id"]] = symbol
+        self._pending_claim[symbol] = row["trade_id"]
+
         now = time.time()
         row = {**row, "opened_at": now, "expires_at": now + row["duration_minutes"] * 60}
 
@@ -392,6 +407,7 @@ class Bot:
         if shadow:
             self.storage.record_trade({**row, "shadow": 1, "contract_id": None, "balance_before": None})
             self.open_positions[row["trade_id"]] = symbol
+            self._pending_claim.pop(symbol, None)
             self.logger.info(f"{symbol} SHADOW TRADE (not executed): ev={row['expected_value']:+.4f} "
                              f"stake={row['stake']} resolves in {row['duration_minutes']}m")
             return
@@ -424,6 +440,7 @@ class Bot:
 
         self.storage.record_trade({**row, "shadow": 0, "contract_id": contract_id, "balance_before": balance_before})
         self.open_positions[row["trade_id"]] = symbol
+        self._pending_claim.pop(symbol, None)
         self.sm.transition(State.POSITION_OPEN, symbol)
         self.logger.info(f"{symbol} TRADE EXECUTED: contract_id={contract_id} stake={row['stake']} ev={row['expected_value']:+.4f}")
         await self._track_contract(row["trade_id"], symbol, row["raw_probability"], contract_id)

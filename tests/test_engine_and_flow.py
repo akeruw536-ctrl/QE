@@ -307,3 +307,33 @@ def test_loss_streak_breaker_pauses_then_allows_one_probe_trade(bot, monkeypatch
         await bot._process_signal("1HZ90V", "DOWN")
         return paused, probed, again, len(calls)
     assert asyncio.run(go()) == (0, 1, 1, 2)
+
+
+# ------------------------------------- two symbols decided at the same moment: only ONE contract
+def test_two_symbols_signalling_together_open_only_one_contract(bot):
+    bot.cfg.symbols = ["1HZ90V", "RDBEAR"]
+    bot.cfg.jump_times_raw = ""
+    bot.cfg.max_concurrent_contracts = 1
+
+    async def go():
+        bot.client.candles = _candles(True)
+        await bot._prime_candles(); await bot._prime_ticks()
+        await asyncio.gather(bot._handle_signal("1HZ90V", "SCAN"), bot._handle_signal("RDBEAR", "SCAN"))
+    asyncio.run(go())
+    assert len(bot.storage.recent_trades()) == 1 and bot._open_count() == 1
+
+
+def test_a_failed_buy_releases_the_slot(bot, monkeypatch):
+    bot.cfg.shadow_mode = False
+    from app.deriv.client import DerivClient  # noqa: F401
+
+    async def boom(*a, **k):
+        raise RuntimeError("buy rejected")
+    bot.client.buy_contract = boom
+
+    async def go():
+        bot.client.candles = _candles(True)
+        await bot._prime_candles(); await bot._prime_ticks()
+        await bot._handle_signal("1HZ90V", "SCAN")
+    asyncio.run(go())
+    assert bot._open_count() == 0 and bot._pending_claim == {}
