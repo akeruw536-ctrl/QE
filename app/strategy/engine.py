@@ -3,6 +3,7 @@ Decision pipeline, run only when the entry signal fires:
 
     signal (EMA cross + tick + candle, checked by the caller)
       -> regime gate           [ADDED]  range contract needs a range-like market
+      -> polynomial gate/drift [ADDED]  USE_POLY_GATE / USE_POLY_DRIFT (off by default)
       -> barrier candidates              XML offsets (+ scaled widths [ADDED])
       -> Monte Carlo + calibration [ADDED]  P(exit inside barriers)
       -> live Deriv proposal             never trade on theoretical payout
@@ -26,6 +27,7 @@ from app.deriv.client import DerivClient
 from app.features.stats import detect_regime, log_returns, realized_volatility
 from app.models.calibration import CalibrationTracker
 from app.models.monte_carlo import MCResult, estimate_probability_in_range
+from app.models.polynomial import fit_polynomial, trend_too_strong
 from app.strategy.barriers import BarrierChoice, candidate_barriers
 from app.strategy.filters import evaluate
 
@@ -53,14 +55,14 @@ def _rejection(symbol: str, duration: int, regime: str, reason: str, **extra) ->
 
 
 def _price_candidates(current_price: float, rets: np.ndarray, duration: int, current_vol: float,
-                      choices: List[BarrierChoice], n_paths: int) -> List[MCResult]:
+                      choices: List[BarrierChoice], n_paths: int, drift: float = 0.0) -> List[MCResult]:
     """CPU-bound; called through asyncio.to_thread so the WebSocket pump and
     tick stream keep being serviced while we simulate."""
     return [
         estimate_probability_in_range(
             current_price, rets, duration,
             current_price + ch.lower_offset, current_price + ch.upper_offset,
-            current_vol, n_paths,
+            current_vol, n_paths, drift=drift,
         )
         for ch in choices
     ]
@@ -100,6 +102,23 @@ async def evaluate_signal(
                     f"vol={current_vol:.5f} -> {reason}")
         return ScanOutcome(symbol, False, None, [_rejection(symbol, duration, regime_name, reason)])
 
+    # ---- polynomial layer [ADDED] -------------------------------------
+    poly_drift = 0.0
+    if cfg.use_poly_gate or cfg.use_poly_drift:
+        poly = fit_polynomial(closes, degree=cfg.poly_degree, window=cfg.poly_window,
+                              horizon=duration, weight=cfg.poly_drift_weight,
+                              max_sigmas=cfg.poly_max_drift_sigmas)
+        if poly is None:
+            logger.info(f"{symbol}: polynomial fit unavailable -- layer skipped for this signal")
+        else:
+            logger.info(f"{symbol} | sig={direction} | {poly.summary()}")
+            if cfg.use_poly_gate and trend_too_strong(poly, cfg.poly_max_z, cfg.poly_min_r2):
+                reason = f"POLY TREND z={poly.z:+.2f} r2={poly.r2:.2f}"
+                logger.info(f"{symbol} | sig={direction} -> {reason}")
+                return ScanOutcome(symbol, False, None, [_rejection(symbol, duration, regime_name, reason)])
+            if cfg.use_poly_drift:
+                poly_drift = poly.displacement
+
     # ---- barrier candidates ------------------------------------------
     choices = candidate_barriers(
         symbol, cfg.barrier_mode, cfg.fixed_barriers, cfg.barrier_vol_multiple,
@@ -111,7 +130,7 @@ async def evaluate_signal(
 
     mcs = await asyncio.to_thread(
         _price_candidates, current_price, rets, duration, current_vol, choices,
-        cfg.monte_carlo.default_paths,
+        cfg.monte_carlo.default_paths, poly_drift,
     )
 
     stake = staking.stake_for(consecutive_losses=consecutive_losses)

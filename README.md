@@ -24,6 +24,11 @@ Deploys exactly like ER: Dockerfile + `python run.py` on Railway.
 5. **Trading hours** (`TRADING_WINDOWS_UTC`): per-symbol windows in UTC/GMT, e.g. `1HZ10V:0-9,RDBEAR:9-24`. Start is inclusive, end is exclusive (`0-9` = 00:00-08:59, `9-24` = 09:00-23:59); `22-4` wraps midnight; repeat a symbol for several windows (`RDBEAR:0-2,RDBEAR:9-24`). Symbols not listed trade all day; unset/empty = no restriction. Signals outside a symbol's window are ignored before any proposal or Monte Carlo work. A typo is reported at startup (and LIVE mode falls back to shadow-only, like any other config problem). `/stats` shows `trading_windows_utc` and `in_window_now`.
 6. **Safety rails**: `STAKING_MAXIMUM_STAKE` (the XML had none), session halt that lasts until 00:00 UTC instead of stopping forever, DB retry/fallback, restart-safe ladder.
 
+7. **Polynomial layer** (`USE_POLY_GATE`, `USE_POLY_DRIFT`, both off by default; `app/models/polynomial.py`): a least-squares polynomial `p(t) = c0 + c1 t + c2 t^2 (+ c3 t^3)` is fitted to the last `POLY_WINDOW` candle closes (`POLY_DEGREE` 1-3). Its derivative gives the live slope and curvature; solving `p'(t) = 0` gives the turning point; `p(H) - p(0)` (H = contract minutes) is the projected move.
+   - **Gate** (`POLY_MAX_Z`, `POLY_MIN_R2`): skip the signal when the curve projects a move bigger than `POLY_MAX_Z` random-walk sigmas and explains at least `POLY_MIN_R2` of the window (a trending market is a poor fit for Ends Between). Rejection reason `POLY TREND z=... r2=...`.
+   - **Drift** (`POLY_DRIFT_WEIGHT`, `POLY_MAX_DRIFT_SIGMAS`): shift the Monte Carlo finishing prices by the projected move, shrunk by the weight and clamped, so an asymmetric barrier pair is priced against where the curve says price is heading. Polynomials extrapolate badly, which is why both guards exist.
+   - Defaults are untuned starting points. Judge them in shadow mode the same way as the other layers.
+
 With `USE_REGIME_GATE=false USE_EDGE_GATE=false BARRIER_SCALES=1.0 STAKING_MAXIMUM_STAKE=100` it is the plain XML strategy.
 
 ## Railway

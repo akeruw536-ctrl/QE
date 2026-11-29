@@ -162,6 +162,24 @@ class Config:
     max_probability_uncertainty: float = float(os.getenv("MAX_PROB_UNCERTAINTY", "0.06"))
     max_model_disagreement: float = float(os.getenv("MAX_MODEL_DISAGREEMENT", "0.05"))
 
+    # --- polynomial layer ([ADDED], both OFF by default) ---
+    # Least-squares polynomial fitted to the last POLY_WINDOW candle closes
+    # (see app/models/polynomial.py). POLY_DEGREE is 1..3.
+    poly_degree: int = int(os.getenv("POLY_DEGREE", "2"))
+    poly_window: int = int(os.getenv("POLY_WINDOW", "30"))
+    # Gate: skip the signal when the fitted curve projects a move over the
+    # contract life larger than POLY_MAX_Z random-walk sigmas (a trending
+    # market is a poor fit for Ends Between), provided the fit explains at
+    # least POLY_MIN_R2 of the window.
+    use_poly_gate: bool = field(default_factory=lambda: _env_bool("USE_POLY_GATE", False))
+    poly_max_z: float = float(os.getenv("POLY_MAX_Z", "1.0"))
+    poly_min_r2: float = float(os.getenv("POLY_MIN_R2", "0.5"))
+    # Drift: shift the Monte Carlo finishing prices by the fitted displacement,
+    # shrunk by POLY_DRIFT_WEIGHT (0..1) and clamped to POLY_MAX_DRIFT_SIGMAS.
+    use_poly_drift: bool = field(default_factory=lambda: _env_bool("USE_POLY_DRIFT", False))
+    poly_drift_weight: float = float(os.getenv("POLY_DRIFT_WEIGHT", "0.5"))
+    poly_max_drift_sigmas: float = float(os.getenv("POLY_MAX_DRIFT_SIGMAS", "2.0"))
+
     # --- trading hours ([ADDED]) ---
     # Per-symbol UTC (GMT) trading windows, e.g. "1HZ10V:0-9,RDBEAR:9-24".
     # Start inclusive, end exclusive, wraps midnight if start > end. Symbols
@@ -235,6 +253,14 @@ class Config:
             problems.append("BARRIER_SCALES must be positive numbers.")
         if self.duration_minutes < 1:
             problems.append("DURATION_MINUTES must be >= 1.")
+        if not 1 <= self.poly_degree <= 3:
+            problems.append("POLY_DEGREE must be 1, 2 or 3.")
+        if self.poly_window < self.poly_degree + 3:
+            problems.append("POLY_WINDOW must be at least POLY_DEGREE + 3.")
+        if not 0.0 <= self.poly_drift_weight <= 1.0:
+            problems.append("POLY_DRIFT_WEIGHT must be between 0 and 1.")
+        if self.poly_max_z <= 0 or self.poly_max_drift_sigmas <= 0:
+            problems.append("POLY_MAX_Z and POLY_MAX_DRIFT_SIGMAS must be positive.")
         try:
             windows = parse_trading_windows(self.trading_windows_raw)
         except ValueError as exc:
