@@ -88,7 +88,7 @@ def test_edge_gate_off_buys_at_the_xml_barriers_and_follows_the_ladder():
     assert (dur, lo, up) == (2, -41.31, 41.46)                    # XML offsets, 2dp
     row = out.trade_row
     assert row["lower_barrier"] == pytest.approx(28000.0 - 41.31)
-    assert row["model_version"] == "qe-v1"
+    assert row["model_version"] == "qe-v2-robust"
 
 
 def test_edge_gate_rejects_when_the_model_sees_no_edge():
@@ -238,3 +238,72 @@ def test_best_candidate_is_chosen_by_the_configured_criterion(monkeypatch, selec
 
 def test_invalid_selection_is_reported():
     assert any("BARRIER_SELECTION" in p for p in _cfg(barrier_selection="best").validate())
+
+
+# -------------------------------------------------- quote-driven trigger (SIGNAL_MODE)
+def _tick_bot(bot, mode):
+    bot.cfg.signal_mode = mode
+    bot.cfg.quote_scan_seconds = 60
+    spawned = []
+    bot._spawn = lambda coro, name: (spawned.append(name), coro.close())
+    return spawned
+
+
+def test_quote_mode_scans_on_a_timer_and_ignores_ema_crosses(bot):
+    async def go():
+        bot.client.candles = _candles(True)
+        await bot._prime_candles(); await bot._prime_ticks()
+        spawned = _tick_bot(bot, "quote")
+        det = bot.detectors["1HZ90V"]
+        det.ema_fast, det.ema_slow, det.last_price = 100.02, 100.0, 100.5
+        bot._on_tick("1HZ90V", {"tick": {"quote": 90.0}})     # a cross, but it is the first scan that fires
+        bot._on_tick("1HZ90V", {"tick": {"quote": 89.0}})     # scan timer not elapsed -> nothing
+        bot._last_scan["1HZ90V"] -= 61                         # a minute later
+        bot._on_tick("1HZ90V", {"tick": {"quote": 88.0}})
+        return spawned
+    assert asyncio.run(go()) == ["signal-1HZ90V", "signal-1HZ90V"]
+
+
+def test_ema_mode_never_scans_and_both_mode_does_either(bot):
+    async def go(mode):
+        bot.client.candles = _candles(True)
+        await bot._prime_candles(); await bot._prime_ticks()
+        spawned = _tick_bot(bot, mode)
+        det = bot.detectors["1HZ90V"]
+        det.ema_fast, det.ema_slow, det.last_price = 99.0, 100.0, 99.0   # fast already below slow
+        bot._on_tick("1HZ90V", {"tick": {"quote": 99.0}})                # flat tick -> no cross
+        return spawned
+    assert asyncio.run(go("ema")) == []
+    assert asyncio.run(go("both")) == ["signal-1HZ90V"]
+
+
+# ------------------------------------------------------ loss-streak circuit breaker
+def test_loss_streak_breaker_pauses_then_allows_one_probe_trade(bot, monkeypatch):
+    import run as run_mod
+    calls = []
+
+    async def fake_eval(*a, **k):
+        calls.append(1)
+        from app.strategy.engine import ScanOutcome
+        return ScanOutcome("1HZ90V", False, None, [])
+    monkeypatch.setattr(run_mod, "evaluate_signal", fake_eval)
+    bot.cfg.require_candle_confirmation = False
+    bot.cfg.max_loss_streak, bot.cfg.streak_pause_minutes = 3, 30
+    streak = {"n": 3}
+    monkeypatch.setattr(bot.storage, "consecutive_losses", lambda *a, **k: streak["n"])
+
+    async def go():
+        bot.client.candles = _candles(True)
+        await bot._prime_candles(); await bot._prime_ticks()
+        await bot._process_signal("1HZ90V", "DOWN")           # streak 3 -> pause starts, nothing evaluated
+        paused = len(calls)
+        bot._streak_resume_at = time.time() - 1                # the pause is over
+        await bot._process_signal("1HZ90V", "DOWN")           # same streak -> one probe trade is allowed
+        probed = len(calls)
+        streak["n"] = 4                                        # probe lost -> a new pause
+        await bot._process_signal("1HZ90V", "DOWN")
+        again = len(calls)
+        streak["n"] = 0                                        # a win resets everything
+        await bot._process_signal("1HZ90V", "DOWN")
+        return paused, probed, again, len(calls)
+    assert asyncio.run(go()) == (0, 1, 1, 2)

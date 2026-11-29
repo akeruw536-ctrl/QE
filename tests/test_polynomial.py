@@ -117,9 +117,9 @@ def test_poly_gate_lets_a_quiet_market_through_and_off_means_off():
 
 def test_poly_drift_runs_through_the_pipeline_and_changes_the_probability():
     closes = _closes(n=300, seed=5)
-    cfg_off = _cfg(use_regime_gate=False, barrier_scales=[1.0], min_edge=-1.0, min_ev=-1.0,
+    cfg_off = _cfg(use_regime_gate=False, barrier_scales=[1.0], min_edge=-1.0, min_ev=-1.0, decision_mode="strict",
                    max_probability_uncertainty=1.0, max_model_disagreement=1.0)
-    cfg_on = _cfg(use_regime_gate=False, barrier_scales=[1.0], min_edge=-1.0, min_ev=-1.0,
+    cfg_on = _cfg(use_regime_gate=False, barrier_scales=[1.0], min_edge=-1.0, min_ev=-1.0, decision_mode="strict",
                   max_probability_uncertainty=1.0, max_model_disagreement=1.0,
                   use_poly_drift=True, poly_drift_weight=1.0, poly_max_drift_sigmas=5.0)
     a, b = _run(cfg_off, closes), _run(cfg_on, closes)

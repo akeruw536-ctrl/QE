@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import signal
 import time
 from collections import deque
@@ -37,7 +38,9 @@ from app.strategy.risk import exposure_allows, session_status, utc_day_start, wi
 from app.strategy.signals import TickSignalDetector, candle_confirms, direction_allowed, reference_candle
 from app.strategy.staking import build_staking_engine
 
-CANDLE_HISTORY_COUNT = 300
+# Long history = a precise volatility estimate: the synthetic indices have a constant sigma,
+# so 2000 candles (33 h) pin it to ~1.6 % where 300 candles give ~4 %. Deriv caps one request at 2000.
+CANDLE_HISTORY_COUNT = int(os.getenv("CANDLE_HISTORY_COUNT", "2000"))
 SESSION_CACHE_SECONDS = 3.0
 SHADOW_RESOLVE_INTERVAL_SECONDS = 10
 SHADOW_RESOLVE_GRACE_SECONDS = 3      # let the expiry tick land before asking for it
@@ -60,6 +63,9 @@ class Bot:
         self.candles_by_symbol: dict[str, list] = {}
         self.detectors: dict[str, TickSignalDetector] = {}
         self._evaluating: set[str] = set()
+        self._streak_handled = 0                     # MAX_LOSS_STREAK: streak length already paused for
+        self._streak_resume_at = 0.0
+        self._last_scan: dict[str, float] = {}       # SIGNAL_MODE quote/both: last scan time per symbol
         self._session_cache: tuple | None = None   # (fetched_at, pnl)
         self._session_state_logged = "OK"
         self._window_open: dict[str, bool] = {}     # last logged in/out-of-window state per symbol
@@ -222,16 +228,28 @@ class Bot:
         if quote is None or det is None or self._stop.is_set():
             return
         try:
-            direction = det.feed(float(quote))
+            direction = det.feed(float(quote))      # always fed, so the EMA state stays warm
         except (TypeError, ValueError):
             return
-        if direction is None or not direction_allowed(direction, self.cfg.signal_directions):
+        mode = self.cfg.signal_mode
+        if mode == "quote" or (direction is not None and not direction_allowed(direction, self.cfg.signal_directions)):
+            direction = None
+        # [ADDED] quote-driven trigger: no entry-timing signal was found in the price data
+        # (see README), so instead of waiting for an EMA cross the bot looks at what Deriv is
+        # charging every QUOTE_SCAN_SECONDS and takes the cheapest acceptable contract.
+        scan = False
+        if direction is None and mode in ("quote", "both") and det.ready:
+            if time.time() - self._last_scan.get(symbol, 0.0) >= self.cfg.quote_scan_seconds:
+                direction, scan = "SCAN", True
+        if direction is None:
             return
         if symbol in self._evaluating:
             return
         if (self._open_count(symbol) >= self.cfg.max_concurrent_per_symbol
                 or self._open_count() >= self.cfg.max_concurrent_contracts):
             return  # a contract is running; the XML also waits for its result
+        if scan:
+            self._last_scan[symbol] = time.time()
         self._spawn(self._handle_signal(symbol, direction), f"signal-{symbol}")
 
     def _session(self) -> tuple[str, float]:
@@ -281,12 +299,15 @@ class Bot:
             return
 
         det = self.detectors[symbol]
-        self.logger.info(f"{symbol} SIGNAL {direction}: EMA{self.cfg.ema_fast}={det.ema_fast:.4f} "
-                         f"EMA{self.cfg.ema_slow}={det.ema_slow:.4f} price={det.last_price}")
+        if direction == "SCAN":
+            self.logger.info(f"{symbol} QUOTE SCAN: price={det.last_price}")
+        else:
+            self.logger.info(f"{symbol} SIGNAL {direction}: EMA{self.cfg.ema_fast}={det.ema_fast:.4f} "
+                             f"EMA{self.cfg.ema_slow}={det.ema_slow:.4f} price={det.last_price}")
 
         # fresh candles: the colour check needs the just-finished candle's final OHLC
         await self._refresh_candles(symbol)
-        if self.cfg.require_candle_confirmation:
+        if self.cfg.require_candle_confirmation and direction != "SCAN":
             candle = reference_candle(self.candles_by_symbol.get(symbol, []), time.time(),
                                       self.cfg.candle_granularity_seconds, self.cfg.candle_reference)
             if not candle_confirms(direction, candle):
@@ -304,6 +325,25 @@ class Bot:
         # one bot, one ladder: the XML has a single global Loss Count
         consecutive_losses = self.storage.consecutive_losses(None, shadow=shadow)
 
+        # [ADDED] loss-streak circuit breaker: after MAX_LOSS_STREAK straight losses, cool off.
+        if self.cfg.max_loss_streak > 0 and consecutive_losses >= self.cfg.max_loss_streak:
+            if consecutive_losses != self._streak_handled:
+                self._streak_handled = consecutive_losses
+                self._streak_resume_at = time.time() + self.cfg.streak_pause_minutes * 60
+                self.logger.warning(f"LOSS STREAK {consecutive_losses} >= {self.cfg.max_loss_streak}: "
+                                    f"pausing {self.cfg.streak_pause_minutes:g} min")
+            if time.time() < self._streak_resume_at:
+                return
+        else:
+            self._streak_handled = 0
+
+        balance = None
+        if self.cfg.staking.mode == "fractional" and not shadow:
+            try:
+                balance = _float_or_none((await self.client.balance()).get("balance"))
+            except Exception as exc:  # noqa: BLE001
+                self.logger.warning(f"{symbol}: balance read failed ({exc!r}); using ASSUMED_BALANCE")
+
         self.sm.transition(State.SIMULATING, symbol)
         try:
             outcome = await evaluate_signal(
@@ -311,7 +351,7 @@ class Bot:
                 client=self.client, calibration=self.calibration, staking=self.staking, cfg=self.cfg,
                 logger=self.logger, consecutive_losses=consecutive_losses,
                 stake_multiplier=self.sm.stake_multiplier(),
-                extra_edge_requirement=self.sm.extra_edge_requirement(),
+                extra_edge_requirement=self.sm.extra_edge_requirement(), balance=balance,
             )
         except Exception as exc:  # noqa: BLE001
             self.logger.error(f"{symbol}: decision cycle failed (non-fatal): {exc!r}")

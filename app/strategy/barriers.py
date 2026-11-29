@@ -72,3 +72,33 @@ def candidate_barriers(symbol: str, mode: str, fixed: Dict[str, Tuple[float, flo
         seen.add(key)
         out.append(BarrierChoice(scale=s, upper_offset=u, lower_offset=-l, source=source))
     return out
+
+
+def target_barriers(sig, price: float, duration_minutes: float, targets: List[float], z: float,
+                    decimals: int = 2) -> List[BarrierChoice]:
+    """[ADDED] Symmetric barriers sized so the model's CONSERVATIVE win probability
+    (p - z*sd, see app/models/robust_probability.py) reaches each target. The half-width is
+    found by bisection and rounded UP to `decimals`, so rounding can only make the real
+    probability higher than the target, never lower. `scale` carries the target."""
+    from app.models.robust_probability import prob_inside
+
+    out: List[BarrierChoice] = []
+    seen = set()
+    step = 10 ** -decimals
+    for tp in targets:
+        lo, hi = step, price * 0.5
+        if prob_inside(sig, -hi, hi, price, duration_minutes).lower(z) < tp:
+            continue                       # unreachable (e.g. huge uncertainty): skip this target
+        for _ in range(60):
+            mid = 0.5 * (lo + hi)
+            if prob_inside(sig, -mid, mid, price, duration_minutes).lower(z) >= tp:
+                hi = mid
+            else:
+                lo = mid
+        half = math.ceil(hi / step - 1e-9) * step
+        half = round(half, decimals)
+        if half <= 0 or half in seen:
+            continue
+        seen.add(half)
+        out.append(BarrierChoice(scale=tp, upper_offset=half, lower_offset=-half, source="target"))
+    return out

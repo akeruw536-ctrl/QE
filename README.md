@@ -29,6 +29,25 @@ Deploys exactly like ER: Dockerfile + `python run.py` on Railway.
    - **Drift** (`POLY_DRIFT_WEIGHT`, `POLY_MAX_DRIFT_SIGMAS`): shift the Monte Carlo finishing prices by the projected move, shrunk by the weight and clamped, so an asymmetric barrier pair is priced against where the curve says price is heading. Polynomials extrapolate badly, which is why both guards exist.
    - Defaults are untuned starting points. Judge them in shadow mode the same way as the other layers.
 
+8. **Robust probability model** (`PROBABILITY_MODEL=robust`, the default; `app/models/robust_probability.py`). Replaces the old 20-candle-volatility bootstrap, which a journal analysis showed was over-confident (it claimed 56.6 % average win probability, 79 % on wide barriers; actual 51.6 %, 54 %). What it does differently:
+   - **One long-window, outlier-trimmed volatility** (`CANDLE_HISTORY_COUNT`, default 2000 candles; `SIGMA_TRIM`) instead of the noisy last-20-candles number. The synthetic indices have a constant sigma, so the old "volatility regime" was sampling noise, and trading on a LOW reading guaranteed under-estimating risk.
+   - **Honest uncertainty**: the probability is integrated over the volatility's own uncertainty (`SIGMA_MODEL_RISK` is a floor), giving a probability and a standard deviation.
+   - **Conservative edge test**: the edge gate uses `p - CONFIDENCE_Z * sd` (default 1.645), so a fluke high estimate or the best-of-9-widths pick cannot create an "edge" by itself.
+   - **Scheduled-jump block** (`JUMP_TIMES_UTC`, default `RDBEAR:00:00,RDBULL:00:00`): those indices jump 3-18 % at 00:00 UTC every day. A contract whose life includes it is never traded; the jump candle is also excluded from the volatility estimate and the bootstrap pool.
+   - The old bootstrap still runs as a cross-check (feeds `model_disagreement`) but now uses the long-window sigma and a jump-free pool.
+   - Calibration buckets are not applied to the new model (`CALIBRATE_ROBUST=false`): they were learned on the old model's outputs. New rows are tagged `model_version=qe-v2-robust`.
+   - Validate it yourself: `python tools/validate_model.py simulate` (known-truth market) and `python tools/validate_model.py journal trades.csv candles.csv`. `tools/fetch_candles.py` downloads the candle history.
+
+9. **Win-rate and blow-up controls** (all env-var driven):
+   - `BARRIER_MODE=target` + `TARGET_WIN_PROBS=0.85,0.90,0.95` + `BARRIER_SELECTION=winprob`: barriers are SIZED from the robust model so the conservative win probability hits each target, then the highest-probability acceptable quote is bought. On the real candle history, barriers sized for 70/80/85/90/95 % finished inside 72/82/87/92/96 % of the time (never below target).
+   - `DECISION_MODE=active` (default) trades the best-EV candidate if its cost is within `MAX_COST`; `strict` demands a positive lower-bound edge.
+   - `SIGNAL_MODE=ema|quote|both`: `quote` scans every `QUOTE_SCAN_SECONDS` instead of waiting for an EMA cross. No entry-timing signal was found in the data (no volatility clustering, no hour-of-day effect, no effect after the cross), so the win rate is set by the barrier width, not by when you enter.
+   - `STAKING_MODE=fractional` + `STAKE_FRACTION=0.01`: stake = 1 % of the live balance; a losing streak SHRINKS the stake. `MAX_LOSS_STREAK=2` + `STREAK_PAUSE_MINUTES=30`: cool off after straight losses.
+   - `USE_BREAK_GUARD=true`: stops trading when the last `BREAK_WINDOW` candles are statistically inconsistent with the long-run volatility, or contain a move beyond `BREAK_MAX_SIGMAS` (scheduled midnight jumps are ignored by it, and blocked separately by `JUMP_TIMES_UTC`).
+   - `python tools/risk_sim.py 27 1000` shows the chance of blowing the account for each staking rule and win rate.
+
+   Suggested Railway variables for a cautious start: `PROBABILITY_MODEL=robust BARRIER_MODE=target TARGET_WIN_PROBS=0.85,0.90,0.95 BARRIER_SELECTION=winprob DECISION_MODE=active MAX_COST=0.10 STAKING_MODE=fractional STAKE_FRACTION=0.01 MAX_LOSS_STREAK=2 SIGNAL_MODE=quote SHADOW_MODE=true DERIV_ACCOUNT_MODE=DEMO`
+
 With `USE_REGIME_GATE=false USE_EDGE_GATE=false BARRIER_SCALES=1.0 STAKING_MAXIMUM_STAKE=100` it is the plain XML strategy.
 
 ## Railway

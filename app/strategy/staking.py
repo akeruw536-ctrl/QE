@@ -66,7 +66,22 @@ class XmlMartingaleStaking:
         return [self.stake_for(n) for n in range(0, top + 1)]
 
 
+class FractionalStaking:
+    """[ADDED] Stake a fixed fraction of the CURRENT balance. A losing streak shrinks the
+    stake (no martingale), so the account cannot be wiped out by a run of losses: after k
+    straight losses the balance is (1 - f)^k of what it was, not zero."""
+
+    def __init__(self, cfg: StakingConfig):
+        self.cfg = cfg
+
+    def stake_for(self, consecutive_losses: int = 0, balance: float | None = None, **_) -> float:
+        bal = balance if (balance is not None and balance > 0) else self.cfg.assumed_balance
+        return _clamp(self.cfg, bal * self.cfg.fraction)
+
+
 def build_staking_engine(cfg: StakingConfig):
+    if cfg.mode == "fractional":
+        return FractionalStaking(cfg)
     if cfg.mode == "fixed":
         return FixedStaking(cfg)
     if cfg.mode == "xml_martingale":
