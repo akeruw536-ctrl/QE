@@ -63,7 +63,6 @@ def estimate_probability_in_range(
     current_volatility: float,
     n_paths: int,
     seed: int | None = None,
-    drift: float = 0.0,
 ) -> MCResult:
     """
     steps: number of return-increments to simulate forward (e.g. minutes-to-
@@ -84,12 +83,6 @@ def estimate_probability_in_range(
     empirical_final = _simulate_paths(current_price, normalized_pool, steps, half, block_size=1, rng=rng)
     block_size = max(2, min(10, steps // 3 or 2))
     block_final = _simulate_paths(current_price, normalized_pool, steps, half, block_size=block_size, rng=rng)
-
-    if drift:
-        # [ADDED] polynomial drift: a price-point displacement (see
-        # app/models/polynomial.py) applied to every simulated finishing price.
-        empirical_final = empirical_final + drift
-        block_final = block_final + drift
 
     def in_range_prob(finals: np.ndarray) -> float:
         return float(np.mean((finals >= lower_barrier) & (finals <= upper_barrier)))

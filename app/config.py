@@ -14,8 +14,6 @@ import re
 from dataclasses import dataclass, field
 from typing import Dict, List, Tuple
 
-from app.strategy.risk import parse_trading_windows
-
 
 def _env_bool(name: str, default: bool) -> bool:
     val = os.getenv(name)
@@ -71,11 +69,6 @@ class StakingConfig:
     martingale_level: int = int(os.getenv("MARTINGALE_LEVEL", "5"))
     # [XML] Do Martingale After = 1: start escalating from the 1st loss.
     martingale_start: int = int(os.getenv("MARTINGALE_START", "1"))
-    # [ADDED] STAKING_MODE=fractional: stake = STAKE_FRACTION x current balance (floor: minimum
-    # stake, ceiling: maximum stake). No martingale: a losing streak SHRINKS the stake instead
-    # of growing it. ASSUMED_BALANCE is used only when the balance cannot be read (shadow/demo).
-    fraction: float = float(os.getenv("STAKE_FRACTION", "0.01"))
-    assumed_balance: float = float(os.getenv("ASSUMED_BALANCE", "30"))
 
 
 @dataclass
@@ -167,83 +160,6 @@ class Config:
     max_probability_uncertainty: float = float(os.getenv("MAX_PROB_UNCERTAINTY", "0.06"))
     max_model_disagreement: float = float(os.getenv("MAX_MODEL_DISAGREEMENT", "0.05"))
 
-    # --- polynomial layer ([ADDED], both OFF by default) ---
-    # Least-squares polynomial fitted to the last POLY_WINDOW candle closes
-    # (see app/models/polynomial.py). POLY_DEGREE is 1..3.
-    poly_degree: int = int(os.getenv("POLY_DEGREE", "2"))
-    poly_window: int = int(os.getenv("POLY_WINDOW", "30"))
-    # Gate: skip the signal when the fitted curve projects a move over the
-    # contract life larger than POLY_MAX_Z random-walk sigmas (a trending
-    # market is a poor fit for Ends Between), provided the fit explains at
-    # least POLY_MIN_R2 of the window.
-    use_poly_gate: bool = field(default_factory=lambda: _env_bool("USE_POLY_GATE", False))
-    poly_max_z: float = float(os.getenv("POLY_MAX_Z", "1.0"))
-    poly_min_r2: float = float(os.getenv("POLY_MIN_R2", "0.5"))
-    # Drift: shift the Monte Carlo finishing prices by the fitted displacement,
-    # shrunk by POLY_DRIFT_WEIGHT (0..1) and clamped to POLY_MAX_DRIFT_SIGMAS.
-    use_poly_drift: bool = field(default_factory=lambda: _env_bool("USE_POLY_DRIFT", False))
-    poly_drift_weight: float = float(os.getenv("POLY_DRIFT_WEIGHT", "0.5"))
-    poly_max_drift_sigmas: float = float(os.getenv("POLY_MAX_DRIFT_SIGMAS", "2.0"))
-
-    # --- probability model ([ADDED]) ---
-    # "robust" (default): long-window trimmed volatility + parameter uncertainty +
-    # lower-confidence-bound edge test + scheduled-jump block (app/models/
-    # robust_probability.py). "bootstrap": the original 20-candle-volatility
-    # Monte Carlo, kept for comparison only (it was shown to be over-confident).
-    probability_model: str = field(default_factory=lambda: os.getenv("PROBABILITY_MODEL", "robust").lower())
-    # An edge must survive CONFIDENCE_Z standard deviations of the model's own
-    # uncertainty: the test uses p - z*sd instead of p.
-    confidence_z: float = float(os.getenv("CONFIDENCE_Z", "1.645"))
-    # Returns beyond this many robust sigmas are dropped from the volatility
-    # estimate (removes scheduled jumps); SIGMA_MODEL_RISK is a floor on the
-    # relative uncertainty of sigma ("the process may not be exactly Gaussian").
-    sigma_trim: float = float(os.getenv("SIGMA_TRIM", "5.0"))
-    sigma_model_risk: float = float(os.getenv("SIGMA_MODEL_RISK", "0.02"))
-    min_sigma_candles: int = int(os.getenv("MIN_SIGMA_CANDLES", "120"))
-    # Known once-a-day jumps (RDBEAR/RDBULL re-anchor at 00:00 UTC, 3-18 %).
-    # A contract whose life includes one is never traded. SYMBOL:HH:MM, UTC.
-    jump_times_raw: str = field(default_factory=lambda: os.getenv("JUMP_TIMES_UTC", "RDBEAR:00:00,RDBULL:00:00").strip())
-    # Apply the old bucket calibrator to the robust model too. OFF by default:
-    # its buckets were learned on the OLD model's outputs.
-    calibrate_robust: bool = field(default_factory=lambda: _env_bool("CALIBRATE_ROBUST", False))
-
-    # --- decision + trigger ([ADDED]) ---
-    # DECISION_MODE "active" (default): Deriv's margin makes almost every contract slightly
-    # negative-EV, so waiting for a positive edge means never trading. Active mode trades the
-    # CHEAPEST contract at each opportunity: it takes the candidate with the best estimated EV
-    # as long as its estimated cost (1 - p*payout_multiplier) is at most MAX_COST of the stake.
-    # "strict": trade only when the lower-confidence-bound edge clears MIN_EDGE (rarely, if ever).
-    decision_mode: str = field(default_factory=lambda: os.getenv("DECISION_MODE", "active").lower())
-    max_cost: float = float(os.getenv("MAX_COST", "0.04"))
-    # SIGNAL_MODE "ema": the original EMA-cross trigger. "quote": scan what Deriv charges every
-    # QUOTE_SCAN_SECONDS and take the cheapest acceptable contract (no EMA). "both": either.
-    signal_mode: str = field(default_factory=lambda: os.getenv("SIGNAL_MODE", "ema").lower())
-    quote_scan_seconds: float = float(os.getenv("QUOTE_SCAN_SECONDS", "60"))
-
-    # --- target-probability barriers + risk guards ([ADDED]) ---
-    # BARRIER_MODE=target sizes the barriers from the robust model so that the (conservative)
-    # win probability hits each value in TARGET_WIN_PROBS; the bot then trades the best one.
-    # Pair with BARRIER_SELECTION=winprob to take the highest-probability acceptable quote.
-    target_win_probs: List[float] = field(
-        default_factory=lambda: _env_float_list("TARGET_WIN_PROBS", [0.80, 0.85, 0.90]))
-    # Volatility-break guard: if the last BREAK_WINDOW candles are statistically inconsistent
-    # with the long-run sigma (chi-square p < BREAK_P) or contain a move beyond
-    # BREAK_MAX_SIGMAS, the process may have changed and nothing is traded until it settles.
-    use_break_guard: bool = field(default_factory=lambda: _env_bool("USE_BREAK_GUARD", True))
-    break_window: int = int(os.getenv("BREAK_WINDOW", "30"))
-    break_p: float = float(os.getenv("BREAK_P", "0.0001"))
-    break_max_sigmas: float = float(os.getenv("BREAK_MAX_SIGMAS", "7"))
-    # After MAX_LOSS_STREAK losses in a row, wait STREAK_PAUSE_MINUTES before trading again
-    # (and again after each further loss). 0 = off.
-    max_loss_streak: int = int(os.getenv("MAX_LOSS_STREAK", "0"))
-    streak_pause_minutes: float = float(os.getenv("STREAK_PAUSE_MINUTES", "30"))
-
-    # --- trading hours ([ADDED]) ---
-    # Per-symbol UTC (GMT) trading windows, e.g. "1HZ10V:0-9,RDBEAR:9-24".
-    # Start inclusive, end exclusive, wraps midnight if start > end. Symbols
-    # not listed trade all day; empty/unset = no restriction at all.
-    trading_windows_raw: str = field(default_factory=lambda: os.getenv("TRADING_WINDOWS_UTC", "").strip())
-
     # --- session limits ---
     # [XML] Target Profit = 62, Stop Loss = 200. 0 disables either one.
     target_profit: float = float(os.getenv("TARGET_PROFIT", "62"))
@@ -270,16 +186,6 @@ class Config:
     staking: StakingConfig = field(default_factory=StakingConfig)
     monte_carlo: MonteCarloConfig = field(default_factory=MonteCarloConfig)
 
-    @property
-    def trading_windows(self) -> Dict[str, List[Tuple[int, int]]]:
-        """Parsed TRADING_WINDOWS_UTC. A malformed value is reported by
-        validate() and treated as 'no windows' here so the bot never crashes
-        in a restart loop on a typo (LIVE mode then falls back to shadow)."""
-        try:
-            return parse_trading_windows(self.trading_windows_raw)
-        except ValueError:
-            return {}
-
     def is_live(self) -> bool:
         return self.account_mode == "LIVE"
 
@@ -287,10 +193,8 @@ class Config:
         problems = []
         if self.is_live() and not self.deriv_api_token:
             problems.append("LIVE mode requested but DERIV_API_TOKEN is not set.")
-        if self.staking.mode not in ("xml_martingale", "fixed", "fractional"):
-            problems.append("STAKING_MODE must be 'xml_martingale', 'fixed' or 'fractional'.")
-        if not 0 < self.staking.fraction <= 0.25:
-            problems.append("STAKE_FRACTION must be between 0 and 0.25.")
+        if self.staking.mode not in ("xml_martingale", "fixed"):
+            problems.append("STAKING_MODE must be 'xml_martingale' or 'fixed'.")
         if self.staking.first_stake < self.staking.minimum_stake:
             problems.append("FIRST_STAKE below STAKING_MINIMUM_STAKE.")
         if self.staking.maximum_stake < self.staking.first_stake:
@@ -305,51 +209,14 @@ class Config:
             problems.append("SIGNAL_DIRECTIONS must be down, up or both.")
         if self.candle_reference not in ("closed", "forming"):
             problems.append("CANDLE_REFERENCE must be closed or forming.")
-        if self.barrier_mode not in ("auto", "fixed", "vol", "target"):
-            problems.append("BARRIER_MODE must be auto, fixed, vol or target.")
-        if self.barrier_selection not in ("edge", "ev", "winprob"):
-            problems.append("BARRIER_SELECTION must be edge, ev or winprob.")
-        if not self.target_win_probs or any(not 0.5 <= t < 1.0 for t in self.target_win_probs):
-            problems.append("TARGET_WIN_PROBS must be probabilities between 0.5 and 1.")
-        if self.break_window < 10 or not 0 < self.break_p < 0.5 or self.break_max_sigmas <= 3:
-            problems.append("BREAK_WINDOW >= 10, 0 < BREAK_P < 0.5 and BREAK_MAX_SIGMAS > 3 are required.")
-        if self.max_loss_streak < 0 or self.streak_pause_minutes < 0:
-            problems.append("MAX_LOSS_STREAK and STREAK_PAUSE_MINUTES must be >= 0.")
+        if self.barrier_mode not in ("auto", "fixed", "vol"):
+            problems.append("BARRIER_MODE must be auto, fixed or vol.")
+        if self.barrier_selection not in ("edge", "ev"):
+            problems.append("BARRIER_SELECTION must be edge or ev.")
         if not self.barrier_scales or any(s <= 0 for s in self.barrier_scales):
             problems.append("BARRIER_SCALES must be positive numbers.")
         if self.duration_minutes < 1:
             problems.append("DURATION_MINUTES must be >= 1.")
-        if self.decision_mode not in ("active", "strict"):
-            problems.append("DECISION_MODE must be active or strict.")
-        if self.signal_mode not in ("ema", "quote", "both"):
-            problems.append("SIGNAL_MODE must be ema, quote or both.")
-        if self.max_cost < 0 or self.quote_scan_seconds < 5:
-            problems.append("MAX_COST must be >= 0 and QUOTE_SCAN_SECONDS >= 5.")
-        if self.probability_model not in ("robust", "bootstrap"):
-            problems.append("PROBABILITY_MODEL must be robust or bootstrap.")
-        if self.confidence_z < 0 or self.sigma_trim <= 1 or self.sigma_model_risk < 0:
-            problems.append("CONFIDENCE_Z/SIGMA_MODEL_RISK must be >= 0 and SIGMA_TRIM > 1.")
-        try:
-            from app.models.robust_probability import parse_jump_times
-            parse_jump_times(self.jump_times_raw)
-        except ValueError as exc:
-            problems.append(f"JUMP_TIMES_UTC invalid: {exc}")
-        if not 1 <= self.poly_degree <= 3:
-            problems.append("POLY_DEGREE must be 1, 2 or 3.")
-        if self.poly_window < self.poly_degree + 3:
-            problems.append("POLY_WINDOW must be at least POLY_DEGREE + 3.")
-        if not 0.0 <= self.poly_drift_weight <= 1.0:
-            problems.append("POLY_DRIFT_WEIGHT must be between 0 and 1.")
-        if self.poly_max_z <= 0 or self.poly_max_drift_sigmas <= 0:
-            problems.append("POLY_MAX_Z and POLY_MAX_DRIFT_SIGMAS must be positive.")
-        try:
-            windows = parse_trading_windows(self.trading_windows_raw)
-        except ValueError as exc:
-            problems.append(f"TRADING_WINDOWS_UTC invalid: {exc}")
-        else:
-            unknown = sorted(set(windows) - set(self.symbols))
-            if unknown:
-                problems.append(f"TRADING_WINDOWS_UTC lists symbols not in SYMBOLS: {', '.join(unknown)}.")
         if self.db_schema and not re.fullmatch(r"[a-z_][a-z0-9_]{0,62}", self.db_schema):
             problems.append("DB_SCHEMA must be lowercase letters, digits and _ (e.g. qe).")
         return problems
