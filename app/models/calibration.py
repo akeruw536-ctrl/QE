@@ -21,9 +21,18 @@ def bucket_for(probability: float, width: float = 0.05) -> str:
 
 
 class CalibrationTracker:
-    def __init__(self, storage, min_observations_for_full_trust: int = 40):
+    def __init__(self, storage, min_observations_for_full_trust: int = 40, namespace: str = ""):
+        """`namespace` keeps one model's learning apart from another's. The
+        deep Monte Carlo's raw probabilities mean something different from the
+        old 2-step model's, so it must not be "corrected" by outcomes the old
+        model produced (it is stored as e.g. "qe-v2:0.70-0.75")."""
         self.storage = storage
         self.min_observations_for_full_trust = min_observations_for_full_trust
+        self.namespace = namespace
+
+    def _key(self, raw_probability: float) -> str:
+        b = bucket_for(raw_probability)
+        return f"{self.namespace}:{b}" if self.namespace else b
 
     def snapshot(self) -> Dict[str, Tuple[int, int]]:
         """Current bucket counts; pass to calibrate() to avoid a DB read per call."""
@@ -35,7 +44,7 @@ class CalibrationTracker:
         probability -- see its docstring."""
         if buckets is None:
             buckets = self.storage.get_calibration()
-        key = bucket_for(raw_probability)
+        key = self._key(raw_probability)
         n, wins = buckets.get(key, (0, 0))
         if n == 0:
             return raw_probability
@@ -49,4 +58,4 @@ class CalibrationTracker:
         calibrated value (as run.py previously did) files each outcome under
         a different bucket than the one later consulted, so the calibration
         layer learned a relationship that was never the one it applied."""
-        self.storage.update_calibration(bucket_for(raw_probability), won)
+        self.storage.update_calibration(self._key(raw_probability), won)
