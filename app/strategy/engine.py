@@ -69,10 +69,14 @@ def scan_thresholds(cfg) -> ScanThresholds:
                           max_adx=cfg.max_adx, max_trend_z=cfg.max_trend_z)
 
 
-def _deep_sample(symbol: str, closes: np.ndarray, ticks, current_price: float, cfg) -> TerminalSample:
-    """CPU-bound (~0.1s for 80k paths x 120 steps); run through to_thread."""
+def _deep_sample(symbol: str, closes: np.ndarray, ticks, current_price: float, cfg,
+                 measured_tick_seconds: Optional[float] = None) -> TerminalSample:
+    """CPU-bound (~0.1s for 80k paths x 120 steps); run through to_thread.
+    Tick spacing: TICK_SECONDS if set, else what was measured from Deriv's
+    tick timestamps, else 1s for 1HZ* / 2s for anything else."""
+    spacing = cfg.tick_seconds if cfg.tick_seconds > 0 else (measured_tick_seconds or 0.0)
     rets, steps, resolution = choose_resolution(
-        ticks, closes, cfg.duration_minutes, tick_seconds_for(symbol, cfg.tick_seconds), cfg.deep_mc_min_ticks)
+        ticks, closes, cfg.duration_minutes, tick_seconds_for(symbol, spacing), cfg.deep_mc_min_ticks)
     return simulate_terminal(
         current_price, rets, steps, cfg.deep_mc_paths,
         short_window=cfg.deep_mc_now_window if resolution == "ticks" else 20,
@@ -109,6 +113,7 @@ async def evaluate_entry(
     extra_edge_requirement: float = 0.0,
     candles: Optional[list] = None,
     ticks: Optional[np.ndarray] = None,
+    tick_seconds: Optional[float] = None,
 ) -> ScanOutcome:
     """`candles` (OHLC dicts) and `ticks` (recent tick quotes) feed the market
     scan and the deep Monte Carlo. Without them both fall back to `closes`."""
@@ -154,11 +159,23 @@ async def evaluate_entry(
 
     deep: Optional[TerminalSample] = None
     if cfg.use_deep_mc:
-        deep = await asyncio.to_thread(_deep_sample, symbol, closes, ticks, current_price, cfg)
+        deep = await asyncio.to_thread(_deep_sample, symbol, closes, ticks, current_price, cfg, tick_seconds)
         mcs = [None] * len(choices)
         if not deep.finals:
             logger.warning(f"{symbol}: deep Monte Carlo had too little data -- entry skipped")
             return ScanOutcome(symbol, False, None, [], scan)
+        # ---- confluence: strongly calm and no recent push, before any quote
+        drift_z = float(deep.info.get("mu_hat_z", 0.0))
+        missing = []
+        if cfg.use_market_scan and scan.calm_score < cfg.min_calm_score:
+            missing.append(f"CALM {scan.calm_score:.2f}<{cfg.min_calm_score:.2f}")
+        if abs(drift_z) > cfg.max_drift_z:
+            missing.append(f"DRIFT |z| {abs(drift_z):.2f}>{cfg.max_drift_z:.2f}")
+        if missing:
+            reason = "SIGNALS DISAGREE: " + "; ".join(missing)
+            logger.debug(f"{symbol} | {scan.summary()} -> {reason}")
+            return ScanOutcome(symbol, False, None, [_rejection(
+                symbol, duration, regime_name, reason, calm_score=scan.calm_score)], scan)
         g = deep.garch
         logger.info(
             f"{symbol} | {scan.summary()} | deepMC {deep.resolution} "
@@ -273,7 +290,7 @@ async def evaluate_entry(
             "mc_resolution": deep.resolution if deep is not None else "candles-legacy",
         }
 
-        logger.info(
+        logger.debug(
             f"{symbol} | dur={duration}m | off=[{lower_offset:+.2f},{upper_offset:+.2f}] "
             f"({ch.source} x{ch.scale:g}) | regime={regime_name}({regime.confidence:.2f}) | vol={current_vol:.5f} | "
             f"raw_p={mc.probability:.3f} worst_p={worst_p:.3f} cal_p={calibrated:.3f} implied_p={decision.implied_probability:.3f} "
@@ -288,5 +305,30 @@ async def evaluate_entry(
             rejections.append({**row, "rejection_reason": decision.reason})
 
     if best_decision is not None and best_row is not None:
+        r = best_row
+        logger.info(
+            f"{symbol} ALL SIGNALS AGREE: calm={scan.calm_score:.2f} vol_pctl={scan.vol_percentile:.2f} "
+            f"adx={scan.adx if scan.adx is not None else float('nan'):.1f} "
+            f"drift_z={deep.info.get('mu_hat_z', 0.0) if deep is not None else 0.0:+.2f} "
+            f"regime={regime_name}({regime.confidence:.2f})")
+        logger.info(
+            f"{symbol} ACCEPTED off=[{r['lower_barrier'] - r['entry_price']:+.2f},{r['upper_barrier'] - r['entry_price']:+.2f}] "
+            f"raw_p={r['raw_probability']:.3f} worst_p={r['worst_case_probability']:.3f} "
+            f"cal_p={r['calibrated_probability']:.3f} implied_p={r['implied_probability']:.3f} "
+            f"edge={r['edge']:+.3f} payout_x={r['payout_multiplier']:.3f}")
         return ScanOutcome(symbol, True, best_row, rejections, scan)
+    if rejections:
+        # One line per check instead of one per width: the closest call, and
+        # how many widths failed for which reason. Full detail at LOG_LEVEL=DEBUG.
+        b = max(rejections, key=lambda x: x["edge"] if x.get("edge") is not None else -9)
+        counts: dict = {}
+        for x in rejections:
+            counts[x["rejection_reason"]] = counts.get(x["rejection_reason"], 0) + 1
+        logger.info(
+            f"{symbol} NO TRADE ({len(rejections)} widths: "
+            + ", ".join(f"{v}x {k}" for k, v in counts.items())
+            + f") | best: off=[{b['lower_barrier'] - b['entry_price']:+.2f},{b['upper_barrier'] - b['entry_price']:+.2f}] "
+            f"raw_p={b['raw_probability']:.3f} worst_p={b['worst_case_probability']:.3f} "
+            f"cal_p={b['calibrated_probability']:.3f} implied_p={b['implied_probability']:.3f} "
+            f"edge={b['edge']:+.3f} -> {b['rejection_reason']}")
     return ScanOutcome(symbol, False, None, rejections, scan)
