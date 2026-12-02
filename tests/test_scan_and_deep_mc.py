@@ -254,3 +254,106 @@ def test_new_config_is_validated():
     assert any("MAX_VOL_PERCENTILE" in p for p in _cfg(max_vol_percentile=1.5).validate())
     assert any("MIN_IN_RANGE_PROB" in p for p in _cfg(min_in_range_probability=1.0).validate())
     assert not Config().validate()
+
+
+# ------------------------------------------------- calibration / spacing / journal
+def test_old_model_calibration_does_not_bend_deep_mc_probabilities():
+    st = _storage()
+    for _ in range(60):                      # old model: "0.90" won only 65%
+        st.update_calibration("0.90-0.95", _ % 20 < 13)
+    old = CalibrationTracker(st)
+    new = CalibrationTracker(st, namespace="qe-v2")
+    assert old.calibrate(0.93) == pytest.approx(0.65)
+    assert new.calibrate(0.93) == 0.93
+    new.record_outcome(0.93, True)
+    assert st.get_calibration()["qe-v2:0.90-0.95"] == (1, 1)
+
+
+def test_measured_tick_spacing_sets_the_simulation_steps():
+    from app.strategy.engine import _deep_sample
+    closes = np.array([c["close"] for c in calm_candles()])
+    t = calm_ticks()
+    assert _deep_sample("RDBEAR", closes, t, float(t[-1]), _cfg()).steps == 60          # name rule: 2s
+    assert _deep_sample("RDBEAR", closes, t, float(t[-1]), _cfg(), 1.0).steps == 120    # measured 1s
+    assert _deep_sample("RDBEAR", closes, t, float(t[-1]), _cfg(tick_seconds=2.0), 1.0).steps == 60  # override
+
+
+def test_only_the_closest_quoted_rejection_is_journaled(bot):  # noqa: F811
+    bot.cfg.min_payout_multiplier = 5.0      # every width fails, edge gate or not
+    async def go():
+        bot.client.candles = _candles(True)
+        await bot._prime_candles(); await bot._prime_ticks()
+        await bot._handle_entry("1HZ90V")
+    bot.cfg.barrier_scales = [0.8, 1.0, 1.2]
+    asyncio.run(go())
+    with bot.storage.engine.begin() as c:
+        from sqlalchemy import text
+        n = c.execute(text("select count(*) from rejected_signals")).scalar()
+    assert len(bot.client.proposals) == 3 and n == 1
+
+
+# ------------------------------------------------------------- trade mode
+def _preset(mode):
+    """Config with TRADE_MODE applied the way it is at startup (settings are
+    read once at import, so tests set the mode on the instance and re-run the preset)."""
+    c = _cfg()
+    c.trade_mode = mode
+    c.min_edge, c.min_ev, c.min_worst_case_edge, c.min_in_range_probability, c.barrier_selection = \
+        0.02, 0.0, 0.0, 0.60, "edge"
+    c.__post_init__()
+    return c
+
+
+def test_confluence_trades_a_fairly_priced_contract_when_everything_agrees():
+    c = _preset("confluence")
+    assert c.min_edge == -0.02 and c.min_worst_case_edge == pytest.approx(-0.06) and c.barrier_selection == "ev"
+    # model ~0.64 at the XML width; payout 1.58x -> implied 0.633: about fair
+    out = _run(c, PayoutClient(1.58))
+    assert out.traded, [r["rejection_reason"] for r in out.rejections]
+    assert not _run(_preset("strict"), PayoutClient(1.58)).traded
+    # implied 0.69 vs ~0.64: too expensive even when every signal agrees
+    assert not _run(c, PayoutClient(1.45)).traded
+
+
+def test_confluence_waits_when_calm_or_drift_disagree_without_spending_quotes():
+    client = PayoutClient(1.58)
+    out = _run(_preset("confluence"), client, ticks=calm_ticks(), candles=calm_candles())
+    assert out.traded
+    c = _preset("confluence"); c.min_calm_score = 0.99
+    client = PayoutClient(1.58)
+    out = _run(c, client)
+    assert not out.traded and client.proposals == []
+    assert out.rejections[0]["rejection_reason"].startswith("SIGNALS DISAGREE: CALM")
+    rng = np.random.default_rng(4)
+    r = rng.normal(0, TICK_SIGMA, 1800); r[-120:] += 0.25 * TICK_SIGMA      # recent push, scan still passes
+    pushed = PRICE * np.exp(np.cumsum(r))
+    out = _run(_preset("confluence"), PayoutClient(1.58), ticks=pushed)
+    reason = out.rejections[0]["rejection_reason"] if out.rejections else ""
+    assert not out.traded and ("DRIFT" in reason or "MARKET SCAN" in reason), reason
+
+
+def test_explicit_variables_override_the_preset(monkeypatch):
+    monkeypatch.setenv("MIN_EDGE", "0.05")
+    c = _preset("confluence")
+    assert c.min_edge == 0.02          # left as configured, not replaced by the preset's -0.02
+    assert c.min_ev == -0.03           # unset variables still get the preset
+
+
+def test_no_new_entry_during_the_rest_after_a_trade(bot):  # noqa: F811
+    async def go():
+        bot.client.candles = _candles(True)
+        await bot._prime_candles(); await bot._prime_ticks()
+        spawned = []
+        bot._spawn = lambda coro, name: (spawned.append(name), coro.close())
+        bot.cfg.trade_cooldown_seconds = 300
+        bot.storage.record_trade({"trade_id": "t", "symbol": "1HZ90V", "stake": 1.0, "payout": 1.5,
+                                  "opened_at": 0, "expires_at": 1, "shadow": 1})
+        bot.open_positions["t"] = "1HZ90V"
+        bot._settle("t", "1HZ90V", 0.6, True, 0.5, source="shadow")
+        bot._on_tick("1HZ90V", {"tick": {"quote": 28000.5}})        # resting: no check
+        rested = list(spawned)
+        bot._cooldown_until = 0
+        bot._on_tick("1HZ90V", {"tick": {"quote": 28000.6}})        # rest over: check
+        return rested, spawned
+    rested, spawned = asyncio.run(go())
+    assert rested == [] and spawned == ["entry-1HZ90V"]
