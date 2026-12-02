@@ -1,17 +1,24 @@
 """
-Decision pipeline, run only when the entry signal fires:
+Decision pipeline for an Ends Between (EXPIRYRANGE) entry. There is no
+directional trigger: the caller runs this every ENTRY_CHECK_SECONDS while no
+contract is open, and the market itself decides.
 
-    signal (EMA cross + tick + candle, checked by the caller)
-      -> regime gate           [ADDED]  range contract needs a range-like market
-      -> barrier candidates              XML offsets (+ scaled widths [ADDED])
-      -> Monte Carlo + calibration [ADDED]  P(exit inside barriers)
-      -> live Deriv proposal             never trade on theoretical payout
+    entry check
+      -> market scan          [ADDED]  quiet volatility + no trend strength
+      -> regime gate          [ADDED]  range contract needs a range-like market
+      -> barrier candidates             XML offsets (+ scaled widths [ADDED])
+      -> deep Monte Carlo + calibration [ADDED]  P(exit tick inside barriers),
+                                        tick-level, 4-model ensemble, one shared
+                                        terminal sample for every width
+      -> live Deriv proposal            never trade on theoretical payout
       -> edge / EV / uncertainty gate [ADDED]
+         + in-range probability floor + worst-case-model edge
       -> best accepted candidate (BARRIER_SELECTION: edge or ev) is returned for execution
 
-Each [ADDED] layer can be switched off (USE_REGIME_GATE / USE_EDGE_GATE), and
-with both off the bot is the plain XML strategy: signal -> buy at the XML
-barriers whenever Deriv quotes a payout above the stake.
+Each [ADDED] layer can be switched off (USE_MARKET_SCAN / USE_REGIME_GATE /
+USE_EDGE_GATE / USE_DEEP_MC), and with the gates off the bot is the plain XML
+strategy minus its old EMA trigger: buy at the XML barriers whenever Deriv quotes a payout
+above the stake.
 """
 from __future__ import annotations
 
@@ -23,13 +30,16 @@ from typing import List, Optional
 import numpy as np
 
 from app.deriv.client import DerivClient
+from app.features.market_scan import MarketScan, ScanThresholds, scan_market
 from app.features.stats import detect_regime, log_returns, realized_volatility
 from app.models.calibration import CalibrationTracker
+from app.models.deep_monte_carlo import (TerminalSample, choose_resolution, simulate_terminal,
+                                         tick_seconds_for)
 from app.models.monte_carlo import MCResult, estimate_probability_in_range
 from app.strategy.barriers import BarrierChoice, candidate_barriers
 from app.strategy.filters import evaluate
 
-MODEL_VERSION = "qe-v1"
+MODEL_VERSION = "qe-v2"
 MIN_HISTORY_CANDLES = 70
 
 
@@ -39,6 +49,7 @@ class ScanOutcome:
     traded: bool
     trade_row: Optional[dict]
     rejections: List[dict]
+    scan: Optional[MarketScan] = None
 
 
 def _rejection(symbol: str, duration: int, regime: str, reason: str, **extra) -> dict:
@@ -50,6 +61,24 @@ def _rejection(symbol: str, duration: int, regime: str, reason: str, **extra) ->
     }
     row.update(extra)
     return row
+
+
+def scan_thresholds(cfg) -> ScanThresholds:
+    return ScanThresholds(short_ticks=cfg.scan_short_ticks, long_ticks=cfg.scan_long_ticks,
+                          max_vol_percentile=cfg.max_vol_percentile, max_vol_ratio=cfg.max_vol_ratio,
+                          max_adx=cfg.max_adx, max_trend_z=cfg.max_trend_z)
+
+
+def _deep_sample(symbol: str, closes: np.ndarray, ticks, current_price: float, cfg) -> TerminalSample:
+    """CPU-bound (~0.1s for 80k paths x 120 steps); run through to_thread."""
+    rets, steps, resolution = choose_resolution(
+        ticks, closes, cfg.duration_minutes, tick_seconds_for(symbol, cfg.tick_seconds), cfg.deep_mc_min_ticks)
+    return simulate_terminal(
+        current_price, rets, steps, cfg.deep_mc_paths,
+        short_window=cfg.deep_mc_now_window if resolution == "ticks" else 20,
+        drift_window=min(120, cfg.scan_long_ticks) if resolution == "ticks" else 20,
+        drift_persistence=cfg.deep_mc_drift_persistence, resolution=resolution,
+    )
 
 
 def _price_candidates(current_price: float, rets: np.ndarray, duration: int, current_vol: float,
@@ -66,9 +95,8 @@ def _price_candidates(current_price: float, rets: np.ndarray, duration: int, cur
     ]
 
 
-async def evaluate_signal(
+async def evaluate_entry(
     symbol: str,
-    direction: str,
     closes: np.ndarray,
     current_price: float,
     client: DerivClient,
@@ -79,10 +107,14 @@ async def evaluate_signal(
     consecutive_losses: int = 0,
     stake_multiplier: float = 1.0,
     extra_edge_requirement: float = 0.0,
+    candles: Optional[list] = None,
+    ticks: Optional[np.ndarray] = None,
 ) -> ScanOutcome:
+    """`candles` (OHLC dicts) and `ticks` (recent tick quotes) feed the market
+    scan and the deep Monte Carlo. Without them both fall back to `closes`."""
     duration = cfg.duration_minutes
     if len(closes) < MIN_HISTORY_CANDLES:
-        logger.info(f"{symbol}: signal ignored, warming up ({len(closes)} candles)")
+        logger.debug(f"{symbol}: warming up ({len(closes)} candles)")
         return ScanOutcome(symbol, False, None, [])
 
     rets = log_returns(closes)
@@ -91,14 +123,25 @@ async def evaluate_signal(
     regime = detect_regime(closes)
     regime_name = regime.regime.value
 
+    # ---- market strength + volatility scan ----------------------------
+    if candles is None:
+        candles = [{"open": c, "high": c, "low": c, "close": c} for c in closes]
+    scan = scan_market(ticks, candles, scan_thresholds(cfg))
+    if cfg.use_market_scan and not scan.passed:
+        reason = "MARKET SCAN: " + "; ".join(scan.reasons)
+        logger.debug(f"{symbol} | {scan.summary()} -> {reason}")
+        return ScanOutcome(symbol, False, None, [_rejection(
+            symbol, duration, regime_name, reason, calm_score=scan.calm_score)], scan)
+
     # ---- regime gate -------------------------------------------------
     if cfg.use_regime_gate and (regime_name not in cfg.range_regimes
                                 or regime.confidence < cfg.min_regime_confidence):
         reason = (f"REGIME {regime_name}({regime.confidence:.2f}) NOT RANGE-FRIENDLY"
                   if regime_name not in cfg.range_regimes else "REGIME CONFIDENCE TOO LOW")
-        logger.info(f"{symbol} | sig={direction} | regime={regime_name}({regime.confidence:.2f}) "
-                    f"vol={current_vol:.5f} -> {reason}")
-        return ScanOutcome(symbol, False, None, [_rejection(symbol, duration, regime_name, reason)])
+        logger.debug(f"{symbol} | regime={regime_name}({regime.confidence:.2f}) "
+                     f"vol={current_vol:.5f} -> {reason}")
+        return ScanOutcome(symbol, False, None, [_rejection(
+            symbol, duration, regime_name, reason, calm_score=scan.calm_score)], scan)
 
     # ---- barrier candidates ------------------------------------------
     choices = candidate_barriers(
@@ -106,13 +149,28 @@ async def evaluate_signal(
         pool_sigma, current_price, duration, cfg.barrier_scales,
     )
     if not choices:
-        logger.warning(f"{symbol}: no usable barriers (mode={cfg.barrier_mode}) -- signal skipped")
-        return ScanOutcome(symbol, False, None, [])
+        logger.warning(f"{symbol}: no usable barriers (mode={cfg.barrier_mode}) -- entry skipped")
+        return ScanOutcome(symbol, False, None, [], scan)
 
-    mcs = await asyncio.to_thread(
-        _price_candidates, current_price, rets, duration, current_vol, choices,
-        cfg.monte_carlo.default_paths,
-    )
+    deep: Optional[TerminalSample] = None
+    if cfg.use_deep_mc:
+        deep = await asyncio.to_thread(_deep_sample, symbol, closes, ticks, current_price, cfg)
+        mcs = [None] * len(choices)
+        if not deep.finals:
+            logger.warning(f"{symbol}: deep Monte Carlo had too little data -- entry skipped")
+            return ScanOutcome(symbol, False, None, [], scan)
+        g = deep.garch
+        logger.info(
+            f"{symbol} | {scan.summary()} | deepMC {deep.resolution} "
+            f"steps={deep.steps} paths={deep.path_count} "
+            f"garch(a={g.alpha if g else 0:.2f},b={g.beta if g else 0:.2f},df={g.df if g else 0:.1f}) "
+            f"drift_z={deep.info.get('mu_hat_z', 0.0):+.2f}"
+        )
+    else:
+        mcs = await asyncio.to_thread(
+            _price_candidates, current_price, rets, duration, current_vol, choices,
+            cfg.monte_carlo.default_paths,
+        )
 
     stake = staking.stake_for(consecutive_losses=consecutive_losses)
     if stake_multiplier != 1.0:
@@ -123,7 +181,8 @@ async def evaluate_signal(
     if cfg.use_edge_gate:
         gate = dict(min_edge=cfg.min_edge, min_ev=cfg.min_ev,
                     max_probability_uncertainty=cfg.max_probability_uncertainty,
-                    max_model_disagreement=cfg.max_model_disagreement,
+                    max_model_disagreement=(cfg.deep_mc_max_disagreement if cfg.use_deep_mc
+                                            else cfg.max_model_disagreement),
                     extra_edge_requirement=extra_edge_requirement)
     else:
         gate = dict(min_edge=-1.0, min_ev=-1.0, max_probability_uncertainty=1.0,
@@ -148,8 +207,14 @@ async def evaluate_signal(
         return d.edge if cfg.barrier_selection == "edge" else d.expected_value
 
     for (ch, mc), proposal in zip(valid, quotes):
-        calibrated = calibration.calibrate(mc.probability, buckets=calibration_buckets)
         lower_offset, upper_offset = ch.lower_offset, ch.upper_offset
+        if deep is not None:
+            # Same terminal paths for every width. Barriers are placed around
+            # the spot the simulation started from; the entry-spot shift
+            # Deriv applies moves both barriers together, so it is ignored.
+            mc = deep.probability(current_price + lower_offset, current_price + upper_offset)
+        worst_p = getattr(mc, "worst_probability", mc.probability)
+        calibrated = calibration.calibrate(mc.probability, buckets=calibration_buckets)
         if isinstance(proposal, Exception):
             logger.warning(f"{symbol}: proposal failed for x{ch.scale:g} ({proposal!r}) -- skipping candidate")
             continue
@@ -179,6 +244,16 @@ async def evaluate_signal(
             regime_confidence=regime.confidence, min_regime_confidence=0.0,
             duration_minutes=duration, edge_duration_scaling=0.0,
         )
+        # Deep-MC gates, part of the edge gate: the exit tick must be likely
+        # to land between the barriers, and even the most pessimistic model
+        # (trend-continuation stress included) must still see an edge.
+        if decision.accept and cfg.use_edge_gate:
+            if cfg.min_in_range_probability > 0 and calibrated < cfg.min_in_range_probability:
+                decision.accept, decision.reason = False, f"IN-RANGE PROB {calibrated:.3f}<{cfg.min_in_range_probability:.2f}"
+            elif (cfg.use_deep_mc and cfg.min_worst_case_edge > -1.0
+                  and worst_p - decision.implied_probability < cfg.min_worst_case_edge):
+                decision.accept, decision.reason = False, (
+                    f"WORST-CASE MODEL EDGE {worst_p - decision.implied_probability:+.3f}")
 
         row = {
             "trade_id": str(uuid.uuid4()), "symbol": symbol, "entry_price": entry_spot,
@@ -193,12 +268,15 @@ async def evaluate_signal(
             "volatility": current_vol, "model_disagreement": mc.model_disagreement,
             "mc_path_count": mc.path_count, "decision_score": decision.expected_value,
             "model_version": MODEL_VERSION,
+            "worst_case_probability": worst_p,
+            "vol_percentile": scan.vol_percentile, "adx": scan.adx, "calm_score": scan.calm_score,
+            "mc_resolution": deep.resolution if deep is not None else "candles-legacy",
         }
 
         logger.info(
-            f"{symbol} | sig={direction} | dur={duration}m | off=[{lower_offset:+.2f},{upper_offset:+.2f}] "
+            f"{symbol} | dur={duration}m | off=[{lower_offset:+.2f},{upper_offset:+.2f}] "
             f"({ch.source} x{ch.scale:g}) | regime={regime_name}({regime.confidence:.2f}) | vol={current_vol:.5f} | "
-            f"raw_p={mc.probability:.3f} cal_p={calibrated:.3f} implied_p={decision.implied_probability:.3f} "
+            f"raw_p={mc.probability:.3f} worst_p={worst_p:.3f} cal_p={calibrated:.3f} implied_p={decision.implied_probability:.3f} "
             f"edge={decision.edge:+.3f} payout_x={decision.payout_multiplier:.3f} ev={decision.expected_value:+.4f} "
             f"stake={stake:.2f} -> {decision.reason}"
         )
@@ -210,5 +288,5 @@ async def evaluate_signal(
             rejections.append({**row, "rejection_reason": decision.reason})
 
     if best_decision is not None and best_row is not None:
-        return ScanOutcome(symbol, True, best_row, rejections)
-    return ScanOutcome(symbol, False, None, rejections)
+        return ScanOutcome(symbol, True, best_row, rejections, scan)
+    return ScanOutcome(symbol, False, None, rejections, scan)

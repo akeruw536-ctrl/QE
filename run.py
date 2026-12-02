@@ -4,10 +4,13 @@ Production entrypoint. `python run.py`
 Quantum Ends -- Python port of the "QUANTUM ENDS-IN-OUT" Deriv Bot, built on
 the ER bot's infrastructure (Deriv client, journal, settlement, restart
 safety). Unlike ER, which scans on a timer, this bot is SIGNAL-DRIVEN: every
-tick feeds an EMA(7)/EMA(14) cross detector; a bearish cross confirmed by the
-tick direction and the last 60s candle triggers the decision pipeline
-(app/strategy/engine.py), and an accepted candidate is bought as an Ends
-Between (EXPIRYRANGE) contract.
+tick is buffered, and whenever no contract is open the bot checks the market
+every ENTRY_CHECK_SECONDS (app/strategy/engine.py): market strength /
+volatility scan, regime gate, deep tick-level Monte Carlo of where the exit
+tick will land, and live-priced edge gates. There is no directional trigger
+(the old EMA cross / tick / candle-colour rules are gone): an Ends Between
+(EXPIRYRANGE) contract only cares whether price finishes inside the
+barriers, so entry is decided by that alone.
 
 Startup: connect DB -> connect Deriv -> prime candles + tick EMA state ->
 subscribe ticks -> reattach contracts still open from before a restart ->
@@ -32,9 +35,9 @@ from app.deriv.client import BuyAmbiguousError, DerivClient
 from app.models.calibration import CalibrationTracker
 from app.monitoring.logging_utils import setup_logging
 from app.state_machine import State, StateMachine
-from app.strategy.engine import evaluate_signal
+from app.features.market_scan import scan_market
+from app.strategy.engine import evaluate_entry, scan_thresholds
 from app.strategy.risk import exposure_allows, session_status, utc_day_start
-from app.strategy.signals import TickSignalDetector, candle_confirms, direction_allowed, reference_candle
 from app.strategy.staking import build_staking_engine
 
 CANDLE_HISTORY_COUNT = 300
@@ -45,6 +48,7 @@ STATS_LOG_INTERVAL_SECONDS = 15 * 60
 LIVE_WATCHDOG_INTERVAL_SECONDS = 20
 LIVE_WATCHDOG_GRACE_SECONDS = 20     # let the stream settle it first
 HEALTH_STALE_AFTER_SECONDS = 120
+WAITING_LOG_INTERVAL_SECONDS = 60     # how often "why we're not trading" is logged
 
 
 class Bot:
@@ -58,7 +62,12 @@ class Bot:
         self.client: DerivClient | None = None
         self.closes_by_symbol: dict[str, deque] = {}
         self.candles_by_symbol: dict[str, list] = {}
-        self.detectors: dict[str, TickSignalDetector] = {}
+        self.last_price: dict[str, float] = {}
+        self._next_check: dict[str, float] = {}      # symbol -> earliest next entry check
+        self._waiting_logged: dict[str, float] = {}
+        # recent tick quotes per symbol: market scan + deep Monte Carlo input
+        self.ticks_by_symbol: dict[str, deque] = {}
+        self.last_scan: dict[str, dict] = {}
         self._evaluating: set[str] = set()
         self._session_cache: tuple | None = None   # (fetched_at, pnl)
         self._session_state_logged = "OK"
@@ -94,9 +103,16 @@ class Bot:
 
         self.logger.info(f"ACCOUNT MODE: {self.cfg.account_mode}  |  SHADOW MODE: {self.cfg.shadow_mode}")
         self.logger.info(
-            f"STRATEGY: {self.cfg.symbols} | EMA {self.cfg.ema_fast}/{self.cfg.ema_slow} cross {self.cfg.signal_directions.upper()} | "
-            f"{self.cfg.duration_minutes}m Ends Between | barriers={self.cfg.barrier_mode} scales={self.cfg.barrier_scales} | "
+            f"STRATEGY: {self.cfg.symbols} | {self.cfg.duration_minutes}m Ends Between (no directional trigger, "
+            f"entry check every {self.cfg.entry_check_seconds:g}s) | barriers={self.cfg.barrier_mode} scales={self.cfg.barrier_scales} | "
             f"regime_gate={self.cfg.use_regime_gate} edge_gate={self.cfg.use_edge_gate}"
+        )
+        self.logger.info(
+            f"MARKET SCAN: {'on' if self.cfg.use_market_scan else 'off'} | vol_pctl<={self.cfg.max_vol_percentile} "
+            f"vol_ratio<={self.cfg.max_vol_ratio} adx<={self.cfg.max_adx} |trend_z|<={self.cfg.max_trend_z} "
+            f"windows={self.cfg.scan_short_ticks}/{self.cfg.scan_long_ticks} ticks | "
+            f"DEEP MC: {'on' if self.cfg.use_deep_mc else 'off'} paths/model={self.cfg.deep_mc_paths} "
+            f"min_in_range_p={self.cfg.min_in_range_probability} worst_case_edge>={self.cfg.min_worst_case_edge}"
         )
         if hasattr(self.staking, "ladder"):
             self.logger.info(f"STAKE LADDER (after 0,1,2.. losses): {self.staking.ladder()} "
@@ -128,7 +144,7 @@ class Bot:
         self._spawn(self._stats_loop(), "stats-logger")
 
         self.sm.transition(State.READY)
-        self.logger.info("BOT READY -- waiting for EMA crossover signals")
+        self.logger.info("BOT READY -- checking for calm, range-bound conditions")
 
     async def _prime_candles(self):
         for symbol in self.cfg.symbols:
@@ -136,20 +152,20 @@ class Bot:
             self.logger.info(f"{symbol}: primed with {len(self.closes_by_symbol.get(symbol, ()))} candles")
 
     async def _prime_ticks(self):
-        """Seed each symbol's EMA state from tick history, then subscribe. A
-        cross is detected on the exact tick it happens, like the XML."""
+        """Fill each symbol's tick buffer from history (the scan and the deep
+        Monte Carlo need it), then subscribe to live ticks."""
         for symbol in self.cfg.symbols:
-            det = TickSignalDetector(self.cfg.ema_fast, self.cfg.ema_slow, self.cfg.require_tick_confirmation)
             try:
                 history = await self.client.get_tick_history(symbol, self.cfg.tick_buffer)
             except Exception as exc:  # noqa: BLE001
                 self.logger.warning(f"{symbol}: tick history failed ({exc!r}) -- will warm up from live ticks")
                 history = []
+            buf = self.ticks_by_symbol.setdefault(symbol, deque(maxlen=self.cfg.tick_buffer))
+            buf.extend(float(p) for p in history)
             if history:
-                det.seed(history)
-            self.detectors[symbol] = det
+                self.last_price[symbol] = float(history[-1])
             await self.client.subscribe_ticks(symbol, lambda msg, s=symbol: self._on_tick(s, msg))
-            self.logger.info(f"{symbol}: tick stream subscribed (EMA state {'seeded from %d ticks' % len(history) if det.ready else 'warming up'})")
+            self.logger.info(f"{symbol}: tick stream subscribed ({len(buf)} ticks buffered)")
 
     async def _refresh_candles(self, symbol: str) -> None:
         """Fresh fetch of candle history (OHLC). Deliberately NOT built on the
@@ -190,33 +206,52 @@ class Bot:
 
     # --------------------------------------------------------------- loop
     async def run_forever(self):
-        """Housekeeping only: signals are tick-driven (see _on_tick)."""
+        """Housekeeping only: entry checks are tick-driven (see _on_tick)."""
         while not self._stop.is_set():
             self.sm.reassess_cautions()
+            self._refresh_market_view()
             try:
                 await asyncio.wait_for(self._stop.wait(), timeout=self.cfg.scan_interval_seconds)
             except asyncio.TimeoutError:
                 pass
 
+    def _refresh_market_view(self) -> None:
+        """Cheap scan of every symbol for /stats (no Monte Carlo, no proposals).
+        Gating itself is re-done fresh on each entry check."""
+        th = scan_thresholds(self.cfg)
+        for symbol in self.cfg.symbols:
+            try:
+                sc = scan_market(list(self.ticks_by_symbol.get(symbol, ())),
+                                 self.candles_by_symbol.get(symbol, []), th)
+                self.last_scan[symbol] = {"at": int(time.time()), **sc.as_dict()}
+            except Exception as exc:  # noqa: BLE001
+                self.logger.debug(f"{symbol}: market view refresh failed: {exc!r}")
+
     def _on_tick(self, symbol: str, msg: dict) -> None:
         """Called by the Deriv client for every tick (inside the event loop,
         so it must stay cheap -- all real work is spawned as a task)."""
         quote = (msg.get("tick") or {}).get("quote")
-        det = self.detectors.get(symbol)
-        if quote is None or det is None or self._stop.is_set():
+        if quote is None or self._stop.is_set():
             return
         try:
-            direction = det.feed(float(quote))
+            price = float(quote)
         except (TypeError, ValueError):
             return
-        if direction is None or not direction_allowed(direction, self.cfg.signal_directions):
-            return
+        buf = self.ticks_by_symbol.get(symbol)
+        if buf is None:
+            buf = self.ticks_by_symbol.setdefault(symbol, deque(maxlen=self.cfg.tick_buffer))
+        buf.append(price)
+        self.last_price[symbol] = price
         if symbol in self._evaluating:
             return
         if (self._open_count(symbol) >= self.cfg.max_concurrent_per_symbol
                 or self._open_count() >= self.cfg.max_concurrent_contracts):
-            return  # a contract is running; the XML also waits for its result
-        self._spawn(self._handle_signal(symbol, direction), f"signal-{symbol}")
+            return  # a contract is running; wait for its result like the XML
+        now = time.time()
+        if now < self._next_check.get(symbol, 0.0):
+            return
+        self._next_check[symbol] = now + self.cfg.entry_check_seconds
+        self._spawn(self._handle_entry(symbol), f"entry-{symbol}")
 
     def _session(self) -> tuple[str, float]:
         """(status, pnl): the XML's Target Profit / Stop Loss check, over the
@@ -237,21 +272,29 @@ class Bot:
             self._session_state_logged = status
         return status, pnl
 
-    async def _handle_signal(self, symbol: str, direction: str) -> None:
+    async def _handle_entry(self, symbol: str) -> None:
         if symbol in self._evaluating:
             return
         self._evaluating.add(symbol)
         try:
-            await self._process_signal(symbol, direction)
+            await self._process_entry(symbol)
         except Exception as exc:  # noqa: BLE001
-            self.logger.error(f"{symbol}: signal handling failed (non-fatal): {exc!r}")
-            self.sm.enter_caution(symbol, f"signal error: {exc!r}", self.cfg.caution_cooldown_seconds)
+            self.logger.error(f"{symbol}: entry check failed (non-fatal): {exc!r}")
+            self.sm.enter_caution(symbol, f"entry error: {exc!r}", self.cfg.caution_cooldown_seconds)
         finally:
             self._evaluating.discard(symbol)
             if self._open_count() == 0 and self.sm.state not in (State.READY, State.CAUTION):
                 self.sm.transition(State.READY)
 
-    async def _process_signal(self, symbol: str, direction: str) -> None:
+    def _log_waiting(self, symbol: str, reason: str) -> None:
+        """Scan/regime rejections happen every few seconds while the market is
+        busy; log them at most once a minute so the log stays readable."""
+        now = time.time()
+        if now - self._waiting_logged.get(symbol, 0.0) >= WAITING_LOG_INTERVAL_SECONDS:
+            self._waiting_logged[symbol] = now
+            self.logger.info(f"{symbol} WAITING: {reason}")
+
+    async def _process_entry(self, symbol: str) -> None:
         if self.sm.is_symbol_cautioned(symbol):
             return  # cooling down after an error; clears automatically
         if self._open_count(symbol) >= self.cfg.max_concurrent_per_symbol:
@@ -262,25 +305,17 @@ class Bot:
         if status != "OK":
             return
 
-        det = self.detectors[symbol]
-        self.logger.info(f"{symbol} SIGNAL {direction}: EMA{self.cfg.ema_fast}={det.ema_fast:.4f} "
-                         f"EMA{self.cfg.ema_slow}={det.ema_slow:.4f} price={det.last_price}")
-
-        # fresh candles: the colour check needs the just-finished candle's final OHLC
-        await self._refresh_candles(symbol)
-        if self.cfg.require_candle_confirmation:
-            candle = reference_candle(self.candles_by_symbol.get(symbol, []), time.time(),
-                                      self.cfg.candle_granularity_seconds, self.cfg.candle_reference)
-            if not candle_confirms(direction, candle):
-                self.logger.info(f"{symbol}: signal {direction} skipped -- {self.cfg.candle_reference} "
-                                 f"{self.cfg.candle_granularity_seconds}s candle does not confirm "
-                                 f"(open={candle['open'] if candle else None} close={candle['close'] if candle else None})")
-                return
+        # Candles (ADX, range volatility, regime) only change when a minute
+        # closes, so they are re-fetched once per new candle, not per check.
+        g = self.cfg.candle_granularity_seconds
+        candles = self.candles_by_symbol.get(symbol) or []
+        if not candles or int(candles[-1].get("epoch", 0)) < int(time.time() // g) * g:
+            await self._refresh_candles(symbol)
 
         closes = np.array(self.closes_by_symbol.get(symbol, ()), dtype=float)
-        if len(closes) == 0 or det.last_price is None:
+        current_price = self.last_price.get(symbol)
+        if len(closes) == 0 or current_price is None:
             return
-        current_price = float(det.last_price)
 
         shadow = self.cfg.shadow_mode
         # one bot, one ladder: the XML has a single global Loss Count
@@ -288,12 +323,14 @@ class Bot:
 
         self.sm.transition(State.SIMULATING, symbol)
         try:
-            outcome = await evaluate_signal(
-                symbol=symbol, direction=direction, closes=closes, current_price=current_price,
+            outcome = await evaluate_entry(
+                symbol=symbol, closes=closes, current_price=current_price,
                 client=self.client, calibration=self.calibration, staking=self.staking, cfg=self.cfg,
                 logger=self.logger, consecutive_losses=consecutive_losses,
                 stake_multiplier=self.sm.stake_multiplier(),
                 extra_edge_requirement=self.sm.extra_edge_requirement(),
+                candles=self.candles_by_symbol.get(symbol),
+                ticks=np.array(self.ticks_by_symbol.get(symbol, ()), dtype=float),
             )
         except Exception as exc:  # noqa: BLE001
             self.logger.error(f"{symbol}: decision cycle failed (non-fatal): {exc!r}")
@@ -301,15 +338,25 @@ class Bot:
             self.sm.transition(State.READY)
             return
 
-        for rej in outcome.rejections:
+        if outcome.scan is not None:
+            self.last_scan[symbol] = {"at": int(time.time()), **outcome.scan.as_dict()}
+        # Only candidates that reached a live quote are journaled; scan/regime
+        # rejections recur every few seconds and are logged (rate-limited) instead.
+        quoted = [r for r in outcome.rejections if r.get("payout") is not None]
+        for rej in quoted:
             self.storage.record_rejection({
                 k: rej.get(k) for k in (
                     "symbol", "duration_minutes", "lower_barrier", "upper_barrier", "raw_probability",
                     "calibrated_probability", "payout", "implied_probability", "edge", "expected_value",
-                    "regime", "rejection_reason")
+                    "regime", "rejection_reason", "calm_score")
             })
+        if outcome.rejections and not quoted:
+            self._log_waiting(symbol, outcome.rejections[0]["rejection_reason"])
 
         if not outcome.traded or outcome.trade_row is None:
+            if quoted:
+                # proposals were spent and nothing passed: give the market time to change
+                self._next_check[symbol] = time.time() + self.cfg.quote_cooldown_seconds
             self.sm.transition(State.READY)
             return
 
@@ -529,11 +576,12 @@ class Bot:
                         "target_profit": self.cfg.target_profit, "stop_loss": self.cfg.stop_loss},
             "loss_streak": streak,
             "next_stake": self.staking.stake_for(consecutive_losses=streak),
-            "signals_ready": {s: d.ready for s, d in self.detectors.items()},
+            "ticks_buffered": {s: len(b) for s, b in self.ticks_by_symbol.items()},
             "staked_today": round(self.storage.stake_since(utc_day_start(), shadow=shadow), 2),
             "max_daily_exposure": self.cfg.max_daily_exposure,
             "shadow": self.storage.performance_summary(shadow=True),
             "executed": self.storage.performance_summary(shadow=False),
+            "market": self.last_scan,
         }
 
     async def _stats_loop(self):

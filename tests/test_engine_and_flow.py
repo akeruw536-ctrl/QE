@@ -9,7 +9,7 @@ import pytest
 
 from app.config import Config
 from app.models.calibration import CalibrationTracker
-from app.strategy.engine import evaluate_signal
+from app.strategy.engine import evaluate_entry
 from app.strategy.staking import build_staking_engine
 
 
@@ -55,9 +55,16 @@ def _closes(n=300, price=28000.0, sigma=0.00104, seed=1, drift=0.0):
 
 
 def _cfg(**kw):
+    """The pre-existing tests below exercise the original gates in isolation,
+    so the newer layers (market scan, in-range floor, worst-case edge) are off
+    here; tests/test_scan_and_deep_mc.py covers those."""
     c = Config()
     c.symbols = ["1HZ90V"]
     c.monte_carlo.default_paths = 4000
+    c.deep_mc_paths = 3000
+    c.use_market_scan = False
+    c.min_in_range_probability = 0.0
+    c.min_worst_case_edge = -1.0
     for k, v in kw.items():
         setattr(c, k, v)
     return c
@@ -72,8 +79,8 @@ def _storage():
 
 def _run(cfg, client, closes, losses=0, storage=None):
     st = storage or _storage()
-    out = asyncio.run(evaluate_signal(
-        "1HZ90V", "DOWN", closes, float(closes[-1]), client, CalibrationTracker(st),
+    out = asyncio.run(evaluate_entry(
+        "1HZ90V", closes, float(closes[-1]), client, CalibrationTracker(st),
         build_staking_engine(cfg.staking), cfg, _Log(), consecutive_losses=losses))
     return out
 
@@ -88,7 +95,7 @@ def test_edge_gate_off_buys_at_the_xml_barriers_and_follows_the_ladder():
     assert (dur, lo, up) == (2, -41.31, 41.46)                    # XML offsets, 2dp
     row = out.trade_row
     assert row["lower_barrier"] == pytest.approx(28000.0 - 41.31)
-    assert row["model_version"] == "qe-v1"
+    assert row["model_version"] == "qe-v2"
 
 
 def test_edge_gate_rejects_when_the_model_sees_no_edge():
@@ -138,6 +145,8 @@ def bot(monkeypatch):
     monkeypatch.setenv("USE_REGIME_GATE", "false")
     monkeypatch.setenv("BARRIER_SCALES", "1.0")
     monkeypatch.setenv("MC_PATHS", "3000")
+    monkeypatch.setenv("DEEP_MC_PATHS", "3000")
+    monkeypatch.setenv("USE_MARKET_SCAN", "false")
     monkeypatch.setenv("SHADOW_MODE", "true")
     monkeypatch.delenv("DATABASE_URL", raising=False)
     import run
@@ -148,29 +157,30 @@ def bot(monkeypatch):
 
 
 def _signal(bot, black=True):
+    """One entry check (the name is kept from the old signal-driven flow)."""
     async def go():
         bot.client.candles = _candles(black)
         await bot._prime_candles()
         await bot._prime_ticks()
-        await bot._handle_signal("1HZ90V", "DOWN")
+        await bot._handle_entry("1HZ90V")
     asyncio.run(go())
 
 
-def test_signal_with_black_candle_records_a_shadow_trade_and_occupies_the_slot(bot):
+def test_entry_check_records_a_shadow_trade_and_occupies_the_slot(bot):
     _signal(bot, black=True)
     rows = bot.storage.recent_trades()
     assert len(rows) == 1 and rows[0]["shadow"] == 1 and rows[0]["stake"] == 1.0
     assert bot._open_count() == 1
 
 
-def test_signal_with_white_candle_is_skipped(bot):
-    _signal(bot, black=False)
-    assert bot.storage.recent_trades() == []
+def test_candle_colour_no_longer_matters(bot):
+    _signal(bot, black=False)                     # white candle: the XML would have skipped this
+    assert len(bot.storage.recent_trades()) == 1
 
 
 def test_no_second_trade_while_one_is_open(bot):
     _signal(bot, black=True)
-    asyncio.run(bot._handle_signal("1HZ90V", "DOWN"))
+    asyncio.run(bot._handle_entry("1HZ90V"))
     assert len(bot.storage.recent_trades()) == 1
 
 
@@ -187,23 +197,28 @@ def test_stop_loss_pauses_trading_and_ladder_follows_journal(bot):
     bot.cfg.stop_loss = 200.0
     bot._session_cache = None
     assert bot._session()[0] == "OK"
-    asyncio.run(bot._handle_signal("1HZ90V", "DOWN"))
+    asyncio.run(bot._handle_entry("1HZ90V"))
     t = bot.storage.recent_trades()[0]
     assert t["stake"] == 6.25                              # streak of 2 -> 1 -> 2.5 -> 6.25
 
 
-def test_tick_callback_only_spawns_on_a_confirmed_cross(bot):
+def test_ticks_trigger_an_entry_check_at_most_every_interval_and_never_while_open(bot):
     async def go():
         bot.client.candles = _candles(True)
         await bot._prime_candles(); await bot._prime_ticks()
         spawned = []
         bot._spawn = lambda coro, name: (spawned.append(name), coro.close())
-        det = bot.detectors["1HZ90V"]
-        det.ema_fast, det.ema_slow, det.last_price = 100.02, 100.0, 100.5   # fast just above slow
-        bot._on_tick("1HZ90V", {"tick": {"quote": 90.0}})                    # big drop -> cross down
-        bot._on_tick("1HZ90V", {"tick": {"quote": 89.0}})                    # no new cross
-        return spawned
-    assert asyncio.run(go()) == ["signal-1HZ90V"]
+        n0 = len(bot.ticks_by_symbol["1HZ90V"])
+        bot._on_tick("1HZ90V", {"tick": {"quote": 28000.5}})   # first tick -> check
+        bot._on_tick("1HZ90V", {"tick": {"quote": 28000.7}})   # inside ENTRY_CHECK_SECONDS -> none
+        first = list(spawned)
+        bot._next_check["1HZ90V"] = 0.0                       # interval elapsed
+        bot.open_positions["x"] = "1HZ90V"                     # but a contract is running
+        bot._on_tick("1HZ90V", {"tick": {"quote": 28000.9}})
+        return first, spawned, bot.last_price["1HZ90V"], len(bot.ticks_by_symbol["1HZ90V"]) - n0
+    first, spawned, last, added = asyncio.run(go())
+    assert first == ["entry-1HZ90V"] and spawned == first
+    assert last == 28000.9 and added in (0, 3)          # 0 only if the buffer was already full
 
 
 # --------------------------------------------------- adaptive barrier selection

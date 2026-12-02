@@ -104,20 +104,22 @@ class Config:
     symbols: List[str] = field(default_factory=lambda: _env_list("SYMBOLS", ["1HZ90V"]))
     duration_minutes: int = int(os.getenv("DURATION_MINUTES", "2"))
 
-    # --- entry signal ---
-    # [XML] EMA(7) vs EMA(14) over the tick stream
-    ema_fast: int = int(os.getenv("EMA_FAST", "7"))
-    ema_slow: int = int(os.getenv("EMA_SLOW", "14"))
-    # [XML] only the bearish cross ("Crossing DOWN"). "down", "up" or "both".
-    signal_directions: str = field(default_factory=lambda: os.getenv("SIGNAL_DIRECTIONS", "down").lower())
-    # [XML] last tick must be a fall (check_direction == fall) / candle black
-    require_tick_confirmation: bool = field(default_factory=lambda: _env_bool("REQUIRE_TICK_CONFIRMATION", True))
-    require_candle_confirmation: bool = field(default_factory=lambda: _env_bool("REQUIRE_CANDLE_CONFIRMATION", True))
-    # [XML] 60s candles. "closed" = most recent COMPLETED candle (default),
-    # "forming" = the candle still being built.
+    # --- entry ---
+    # The XML bought on an EMA(7)/EMA(14) cross confirmed by tick direction
+    # and candle colour. That trigger is REMOVED: an Ends Between contract has
+    # no direction, so entry is decided only by the market scan, the regime
+    # gate and the deep Monte Carlo. While no contract is open the market is
+    # checked every ENTRY_CHECK_SECONDS (scan first -- cheap); a check that
+    # reached live quotes and found nothing waits QUOTE_COOLDOWN_SECONDS.
+    entry_check_seconds: float = float(os.getenv("ENTRY_CHECK_SECONDS", "5"))
+    quote_cooldown_seconds: float = float(os.getenv("QUOTE_COOLDOWN_SECONDS", "15"))
+    # 60s candles: ADX, range volatility and the regime detector use them
     candle_granularity_seconds: int = int(os.getenv("CANDLE_GRANULARITY_SECONDS", "60"))
-    candle_reference: str = field(default_factory=lambda: os.getenv("CANDLE_REFERENCE", "closed").lower())
-    tick_buffer: int = int(os.getenv("TICK_BUFFER", "600"))
+    # ticks kept per symbol: feeds the market scan and the
+    # deep Monte Carlo (1800 = 30 min on a 1-second index; Deriv max 5000)
+    tick_buffer: int = int(os.getenv("TICK_BUFFER", "1800"))
+    # seconds between ticks; 0 = auto (1 for 1HZ* symbols, 2 for R_*)
+    tick_seconds: float = float(os.getenv("TICK_SECONDS", "0"))
 
     # --- barriers ---
     # "fixed": XML points offsets, "vol": volatility-scaled, "auto": fixed for
@@ -152,6 +154,43 @@ class Config:
         )
     )
     min_regime_confidence: float = float(os.getenv("MIN_REGIME_CONFIDENCE", "0.55"))
+
+    # [ADDED] market strength + volatility scan (app/features/market_scan.py).
+    # Trades only when the market is quiet relative to its own recent history
+    # and has no directional push.
+    use_market_scan: bool = field(default_factory=lambda: _env_bool("USE_MARKET_SCAN", True))
+    scan_short_ticks: int = int(os.getenv("SCAN_SHORT_TICKS", "60"))
+    scan_long_ticks: int = int(os.getenv("SCAN_LONG_TICKS", "300"))
+    # 0.5 = current volatility must be in the calmer half of the buffer
+    max_vol_percentile: float = float(os.getenv("MAX_VOL_PERCENTILE", "0.5"))
+    # short / long volatility; above this volatility is expanding
+    max_vol_ratio: float = float(os.getenv("MAX_VOL_RATIO", "1.15"))
+    # Wilder ADX(14) on 1-minute candles; above this there is a trend
+    max_adx: float = float(os.getenv("MAX_ADX", "30"))
+    # net tick move in its own standard deviations, short and long window
+    max_trend_z: float = float(os.getenv("MAX_TREND_Z", "2.0"))
+
+    # [ADDED] deep tick-level Monte Carlo (app/models/deep_monte_carlo.py).
+    # false = the original 2-step candle Monte Carlo.
+    use_deep_mc: bool = field(default_factory=lambda: _env_bool("USE_DEEP_MC", True))
+    # paths PER MODEL (4 models; the terminal sample is shared by all widths)
+    deep_mc_paths: int = int(os.getenv("DEEP_MC_PATHS", "20000"))
+    # fewer buffered tick returns than this -> simulate on candles instead
+    deep_mc_min_ticks: int = int(os.getenv("DEEP_MC_MIN_TICKS", "300"))
+    # max spread between the three core models' probabilities. Wider than
+    # MAX_MODEL_DISAGREEMENT (which was sized for the old 2-step model): a
+    # 120-tick vol estimate alone moves a 1-sigma range by ~0.03.
+    deep_mc_max_disagreement: float = float(os.getenv("DEEP_MC_MAX_DISAGREEMENT", "0.10"))
+    # window (ticks) for the "volatility right now" bootstrap model
+    deep_mc_now_window: int = int(os.getenv("DEEP_MC_NOW_WINDOW", "120"))
+    # share of the recent drift the stress model assumes carries on (0..1)
+    deep_mc_drift_persistence: float = float(os.getenv("DEEP_MC_DRIFT_PERSISTENCE", "0.3"))
+    # probability that the exit tick lands between the barriers must reach
+    # this (calibrated, core-model mean). 0 disables.
+    min_in_range_probability: float = float(os.getenv("MIN_IN_RANGE_PROB", "0.60"))
+    # the MOST pessimistic model (drift stress included) must still beat
+    # Deriv's implied probability by this much. -1 disables.
+    min_worst_case_edge: float = float(os.getenv("MIN_WORST_CASE_EDGE", "0.0"))
 
     use_edge_gate: bool = field(default_factory=lambda: _env_bool("USE_EDGE_GATE", True))
     min_payout_multiplier: float = float(os.getenv("MIN_PAYOUT_MULTIPLIER", "1.0"))
@@ -203,18 +242,25 @@ class Config:
             problems.append("MARTINGALE_FACTOR must be >= 0.")
         if self.min_payout_multiplier < 1.0:
             problems.append("MIN_PAYOUT_MULTIPLIER must be >= 1.0.")
-        if self.ema_fast >= self.ema_slow:
-            problems.append("EMA_FAST must be smaller than EMA_SLOW.")
-        if self.signal_directions not in ("down", "up", "both"):
-            problems.append("SIGNAL_DIRECTIONS must be down, up or both.")
-        if self.candle_reference not in ("closed", "forming"):
-            problems.append("CANDLE_REFERENCE must be closed or forming.")
+        if self.entry_check_seconds <= 0 or self.quote_cooldown_seconds < 0:
+            problems.append("ENTRY_CHECK_SECONDS must be > 0 and QUOTE_COOLDOWN_SECONDS >= 0.")
         if self.barrier_mode not in ("auto", "fixed", "vol"):
             problems.append("BARRIER_MODE must be auto, fixed or vol.")
         if self.barrier_selection not in ("edge", "ev"):
             problems.append("BARRIER_SELECTION must be edge or ev.")
         if not self.barrier_scales or any(s <= 0 for s in self.barrier_scales):
             problems.append("BARRIER_SCALES must be positive numbers.")
+        if not 0.0 < self.max_vol_percentile <= 1.0:
+            problems.append("MAX_VOL_PERCENTILE must be in (0, 1].")
+        if self.scan_short_ticks < 10 or self.scan_long_ticks <= self.scan_short_ticks:
+            problems.append("SCAN_SHORT_TICKS must be >= 10 and below SCAN_LONG_TICKS.")
+        if self.use_market_scan and self.tick_buffer < self.scan_long_ticks + self.scan_short_ticks + 1:
+            problems.append("TICK_BUFFER is too small for SCAN_LONG_TICKS + SCAN_SHORT_TICKS "
+                            "(the scan will fall back to candles).")
+        if not 0.0 <= self.deep_mc_drift_persistence <= 1.0:
+            problems.append("DEEP_MC_DRIFT_PERSISTENCE must be between 0 and 1.")
+        if not 0.0 <= self.min_in_range_probability < 1.0:
+            problems.append("MIN_IN_RANGE_PROB must be in [0, 1).")
         if self.duration_minutes < 1:
             problems.append("DURATION_MINUTES must be >= 1.")
         if self.db_schema and not re.fullmatch(r"[a-z_][a-z0-9_]{0,62}", self.db_schema):

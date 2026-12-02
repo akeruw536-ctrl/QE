@@ -63,6 +63,12 @@ trades = Table(
     Column("opened_at", Float),
     Column("expires_at", Float),
     Column("exit_spot", Float),
+    # [ADDED] market scan / deep MC readings at entry
+    Column("worst_case_probability", Float),
+    Column("vol_percentile", Float),
+    Column("adx", Float),
+    Column("calm_score", Float),
+    Column("mc_resolution", String),
 )
 
 rejected_signals = Table(
@@ -81,6 +87,7 @@ rejected_signals = Table(
     Column("expected_value", Float),
     Column("regime", String),
     Column("rejection_reason", String),
+    Column("calm_score", Float),
 )
 
 calibration_buckets = Table(
