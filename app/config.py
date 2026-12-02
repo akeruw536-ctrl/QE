@@ -225,6 +225,43 @@ class Config:
     staking: StakingConfig = field(default_factory=StakingConfig)
     monte_carlo: MonteCarloConfig = field(default_factory=MonteCarloConfig)
 
+    # [ADDED] TRADE_MODE
+    #   confluence (default): a trade opens only when EVERY signal agrees at
+    #     once -- scan passes, market strongly calm (MIN_CALM_SCORE), no recent
+    #     push (MAX_DRIFT_Z), regime range-like, the Monte Carlo models agree
+    #     with each other and even the most pessimistic one is close to Deriv's
+    #     price, finishing-in-range probability >= 60%, and the contract costs
+    #     at most MAX_HOUSE_EDGE below fair. After each trade the bot rests for
+    #     TRADE_COOLDOWN_SECONDS, so trades never run back to back.
+    #   strict: also demands a positive edge over Deriv (MIN_EDGE 0.02).
+    #     Deriv prices these contracts at about fair, so it trades rarely or never.
+    # Any preset variable you set explicitly in Railway wins over the preset.
+    trade_mode: str = field(default_factory=lambda: os.getenv("TRADE_MODE", "confluence").strip().lower())
+    max_house_edge: float = float(os.getenv("MAX_HOUSE_EDGE", "0.02"))
+    # confluence signals (checked before any quote is requested)
+    min_calm_score: float = float(os.getenv("MIN_CALM_SCORE", "0.75"))
+    max_drift_z: float = float(os.getenv("MAX_DRIFT_Z", "1.0"))
+    # rest after every settled trade (0 = none)
+    trade_cooldown_seconds: float = float(os.getenv("TRADE_COOLDOWN_SECONDS", "300"))
+
+    def __post_init__(self) -> None:
+        if self.trade_mode != "confluence":
+            return
+        h = abs(self.max_house_edge)
+        preset = {
+            "MIN_EDGE": ("min_edge", -h),
+            # EV = edge x payout; at a ~1.5x payout a 0.02 edge shortfall is ~0.03
+            "MIN_EV": ("min_ev", -1.5 * h),
+            # the most pessimistic model may sit at most 3x the house margin under Deriv's price
+            "MIN_WORST_CASE_EDGE": ("min_worst_case_edge", -3.0 * h),
+            "MIN_IN_RANGE_PROB": ("min_in_range_probability", 0.60),
+            # cheapest contract among those that pass
+            "BARRIER_SELECTION": ("barrier_selection", "ev"),
+        }
+        for env, (attr, value) in preset.items():
+            if os.getenv(env) is None:
+                setattr(self, attr, value)
+
     def is_live(self) -> bool:
         return self.account_mode == "LIVE"
 
@@ -261,6 +298,14 @@ class Config:
             problems.append("DEEP_MC_DRIFT_PERSISTENCE must be between 0 and 1.")
         if not 0.0 <= self.min_in_range_probability < 1.0:
             problems.append("MIN_IN_RANGE_PROB must be in [0, 1).")
+        if self.trade_mode not in ("confluence", "strict"):
+            problems.append("TRADE_MODE must be confluence or strict.")
+        if not 0.0 <= self.min_calm_score <= 1.0:
+            problems.append("MIN_CALM_SCORE must be between 0 and 1.")
+        if self.max_drift_z <= 0 or self.trade_cooldown_seconds < 0:
+            problems.append("MAX_DRIFT_Z must be > 0 and TRADE_COOLDOWN_SECONDS >= 0.")
+        if not 0.0 <= self.max_house_edge <= 0.10:
+            problems.append("MAX_HOUSE_EDGE must be between 0 and 0.10.")
         if self.duration_minutes < 1:
             problems.append("DURATION_MINUTES must be >= 1.")
         if self.db_schema and not re.fullmatch(r"[a-z_][a-z0-9_]{0,62}", self.db_schema):
