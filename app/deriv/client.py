@@ -550,6 +550,23 @@ class DerivClient:
                 continue
         return out
 
+    async def get_tick_spacing(self, symbol: str, count: int = 100) -> float | None:
+        """Median seconds between recent ticks (1 on 1HZ* indices, 2 on R_*,
+        whatever it really is on anything else). None if it can't be measured."""
+        resp = await self.send({
+            "ticks_history": symbol, "style": "ticks", "end": "latest", "count": int(count),
+        })
+        times = (resp.get("history") or {}).get("times") or []
+        try:
+            t = sorted(float(x) for x in times)
+        except (TypeError, ValueError):
+            return None
+        gaps = [b - a for a, b in zip(t, t[1:]) if b > a]
+        if len(gaps) < 5:
+            return None
+        gaps.sort()
+        return gaps[len(gaps) // 2]
+
     async def subscribe_candles(self, symbol: str, granularity_seconds: int, count: int, callback) -> str:
         key = f"candles:{symbol}:{granularity_seconds}"
         request = {
