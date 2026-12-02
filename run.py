@@ -36,7 +36,7 @@ from app.models.calibration import CalibrationTracker
 from app.monitoring.logging_utils import setup_logging
 from app.state_machine import State, StateMachine
 from app.features.market_scan import scan_market
-from app.strategy.engine import evaluate_entry, scan_thresholds
+from app.strategy.engine import MODEL_VERSION, evaluate_entry, scan_thresholds
 from app.strategy.risk import exposure_allows, session_status, utc_day_start
 from app.strategy.staking import build_staking_engine
 
@@ -57,7 +57,11 @@ class Bot:
         self.logger = setup_logging(self.cfg.log_level)
         self.sm = StateMachine(self.logger)
         self.storage = Storage(self.cfg.database_url, self.cfg.sqlite_path, self.logger, schema=self.cfg.db_schema)
-        self.calibration = CalibrationTracker(self.storage)
+        # deep-MC probabilities get their own calibration buckets; the old
+        # 2-step model keeps the unprefixed ones it learned before v2
+        self.calibration = CalibrationTracker(
+            self.storage, namespace=MODEL_VERSION if self.cfg.use_deep_mc else "")
+        self.tick_spacing: dict[str, float] = {}
         self.staking = build_staking_engine(self.cfg.staking)
         self.client: DerivClient | None = None
         self.closes_by_symbol: dict[str, deque] = {}
@@ -65,6 +69,7 @@ class Bot:
         self.last_price: dict[str, float] = {}
         self._next_check: dict[str, float] = {}      # symbol -> earliest next entry check
         self._waiting_logged: dict[str, float] = {}
+        self._cooldown_until = 0.0                    # no new entry before this (after a trade)
         # recent tick quotes per symbol: market scan + deep Monte Carlo input
         self.ticks_by_symbol: dict[str, deque] = {}
         self.last_scan: dict[str, dict] = {}
@@ -114,6 +119,13 @@ class Bot:
             f"DEEP MC: {'on' if self.cfg.use_deep_mc else 'off'} paths/model={self.cfg.deep_mc_paths} "
             f"min_in_range_p={self.cfg.min_in_range_probability} worst_case_edge>={self.cfg.min_worst_case_edge}"
         )
+        self.logger.info(
+            f"TRADE MODE: {self.cfg.trade_mode} | min_edge={self.cfg.min_edge:+.3f} min_ev={self.cfg.min_ev:+.3f} "
+            f"min_in_range_p={self.cfg.min_in_range_probability:.2f} worst_case_edge>={self.cfg.min_worst_case_edge:+.2f} "
+            f"selection={self.cfg.barrier_selection}"
+            + (f" | needs calm>={self.cfg.min_calm_score:.2f} |drift_z|<={self.cfg.max_drift_z:.2f}, "
+               f"rest {self.cfg.trade_cooldown_seconds:g}s after each trade" if self.cfg.trade_mode == "confluence" else "")
+        )
         if hasattr(self.staking, "ladder"):
             self.logger.info(f"STAKE LADDER (after 0,1,2.. losses): {self.staking.ladder()} "
                              f"| target={self.cfg.target_profit} stop_loss={self.cfg.stop_loss} halt={self.cfg.session_halt}")
@@ -162,6 +174,18 @@ class Bot:
                 history = []
             buf = self.ticks_by_symbol.setdefault(symbol, deque(maxlen=self.cfg.tick_buffer))
             buf.extend(float(p) for p in history)
+            spacing = None
+            if hasattr(self.client, "get_tick_spacing"):
+                try:
+                    spacing = await self.client.get_tick_spacing(symbol)
+                except Exception as exc:  # noqa: BLE001
+                    self.logger.warning(f"{symbol}: could not measure tick spacing ({exc!r})")
+            if spacing:
+                self.tick_spacing[symbol] = spacing
+            steps = max(1, round(self.cfg.duration_minutes * 60 / (self.cfg.tick_seconds or spacing
+                                                                     or (1.0 if symbol.upper().startswith("1HZ") else 2.0))))
+            self.logger.info(f"{symbol}: tick spacing {spacing if spacing else 'unmeasured'}s "
+                             f"-> {steps} Monte Carlo steps per {self.cfg.duration_minutes}m contract")
             if history:
                 self.last_price[symbol] = float(history[-1])
             await self.client.subscribe_ticks(symbol, lambda msg, s=symbol: self._on_tick(s, msg))
@@ -248,6 +272,8 @@ class Bot:
                 or self._open_count() >= self.cfg.max_concurrent_contracts):
             return  # a contract is running; wait for its result like the XML
         now = time.time()
+        if now < self._cooldown_until:
+            return  # resting after the last trade (TRADE_COOLDOWN_SECONDS)
         if now < self._next_check.get(symbol, 0.0):
             return
         self._next_check[symbol] = now + self.cfg.entry_check_seconds
@@ -331,6 +357,7 @@ class Bot:
                 extra_edge_requirement=self.sm.extra_edge_requirement(),
                 candles=self.candles_by_symbol.get(symbol),
                 ticks=np.array(self.ticks_by_symbol.get(symbol, ()), dtype=float),
+                tick_seconds=self.tick_spacing.get(symbol),
             )
         except Exception as exc:  # noqa: BLE001
             self.logger.error(f"{symbol}: decision cycle failed (non-fatal): {exc!r}")
@@ -340,10 +367,13 @@ class Bot:
 
         if outcome.scan is not None:
             self.last_scan[symbol] = {"at": int(time.time()), **outcome.scan.as_dict()}
-        # Only candidates that reached a live quote are journaled; scan/regime
-        # rejections recur every few seconds and are logged (rate-limited) instead.
+        # Only candidates that reached a live quote are journaled, and only the
+        # closest call of each check (the one with the best edge) -- journaling
+        # every width every check wrote ~70k rows a day for two symbols.
+        # Scan/regime rejections are logged (rate-limited) instead.
         quoted = [r for r in outcome.rejections if r.get("payout") is not None]
-        for rej in quoted:
+        best_quoted = sorted(quoted, key=lambda r: r["edge"] if r.get("edge") is not None else -9)[-1:]
+        for rej in best_quoted:
             self.storage.record_rejection({
                 k: rej.get(k) for k in (
                     "symbol", "duration_minutes", "lower_barrier", "upper_barrier", "raw_probability",
@@ -492,6 +522,9 @@ class Bot:
             self.sm.transition(State.READY)
         if not first_time:
             return
+        if self.cfg.trade_cooldown_seconds > 0:
+            self._cooldown_until = time.time() + self.cfg.trade_cooldown_seconds
+            self.logger.info(f"Resting {self.cfg.trade_cooldown_seconds:g}s before the next entry")
         if raw_probability is not None:
             self.calibration.record_outcome(float(raw_probability), won)
         self.logger.info(f"{symbol} SETTLED ({source}): {result} pnl={profit:+.4f}"
